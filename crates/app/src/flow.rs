@@ -7,6 +7,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum FramePlan {
+    Encode,
+    Force,
+    Refine,
+}
+
 #[derive(Default)]
 pub struct Activity {
     last: Option<Instant>,
@@ -31,10 +38,35 @@ impl Activity {
     pub fn batch(&self) -> Arc<AtomicBool> {
         self.written.clone()
     }
-    pub fn refine(&self, now: Instant) -> bool {
+    fn refine(&self, now: Instant) -> bool {
         self.last
             .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(200))
             && self.written.load(Ordering::Acquire)
+    }
+    pub fn plan(
+        &mut self,
+        now: Instant,
+        transmit: bool,
+        force: bool,
+        restarts_pipeline: bool,
+    ) -> Option<FramePlan> {
+        if force {
+            if self.refine(now) {
+                self.refined();
+            }
+            return Some(FramePlan::Force);
+        }
+        if transmit {
+            return Some(FramePlan::Encode);
+        }
+        if !self.refine(now) {
+            return None;
+        }
+        if restarts_pipeline {
+            self.refined();
+            return None;
+        }
+        Some(FramePlan::Refine)
     }
     pub fn refined(&mut self) {
         self.last = None;
@@ -132,6 +164,20 @@ mod tests {
         assert!(gate.transmit(start + Duration::from_secs(13), true, false));
     }
     #[test]
+    fn idle_refinement_skips_restart_only_encoders() {
+        let mut gate = Activity::default();
+        let now = Instant::now();
+        assert!(gate.transmit(now, true, false));
+        gate.batch().store(true, Ordering::Release);
+        let idle = now + Duration::from_millis(200);
+        assert!(!gate.transmit(idle, false, false));
+        assert_eq!(gate.plan(idle, false, false, true), None);
+        assert_eq!(gate.plan(idle, false, true, true), Some(FramePlan::Force));
+        assert_eq!(gate.plan(idle, true, true, false), Some(FramePlan::Force));
+        assert!(!gate.refine(idle));
+    }
+
+    #[test]
     fn one_idle_idr_only_after_a_written_burst() {
         let mut gate = Activity::default();
         let t = Instant::now();
@@ -150,7 +196,10 @@ mod tests {
         gate.batch().store(true, Ordering::Release);
         assert!(gate.transmit(at(670), false, true));
         assert!(!gate.refine(at(869)));
-        assert!(gate.refine(at(870)));
+        assert_eq!(
+            gate.plan(at(870), false, false, enc.keyframe_restarts_pipeline()),
+            Some(FramePlan::Refine)
+        );
         enc.request_keyframe();
         assert!(enc.encode(&frame).unwrap().unwrap().is_keyframe);
         gate.refined();

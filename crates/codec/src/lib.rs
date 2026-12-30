@@ -52,6 +52,8 @@ pub struct EncoderConfig {
     pub height: u32,
     pub target_fps: u16,
     pub bitrate_bps: u32,
+    /// Fixed at negotiation, independent of ABR and host bitrate overrides.
+    pub smooth: bool,
     pub pixel_format: PixelFormat,
     pub color_space: ColorSpace,
     /// Periodic keyframe interval in frames (`0` means only initial + explicit PLI keyframes).
@@ -65,7 +67,8 @@ impl EncoderConfig {
             width,
             height,
             target_fps: 60,
-            bitrate_bps: 4_000_000,
+            bitrate_bps: 6_000_000,
+            smooth: true,
             pixel_format: PixelFormat::Nv12,
             color_space: ColorSpace::Bt709Limited,
             intra_period: 120,
@@ -137,6 +140,10 @@ pub trait VideoEncoder: Send {
     /// None means the bitrate controller skipped this capture.
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Option<EncodedFrame>, CodecError>;
     fn request_keyframe(&mut self);
+    /// Restarting a hardware pipeline is too expensive for idle refinement.
+    fn keyframe_restarts_pipeline(&self) -> bool {
+        false
+    }
     fn set_bitrate_bps(&mut self, bitrate_bps: u32) -> Result<(), CodecError>;
 }
 

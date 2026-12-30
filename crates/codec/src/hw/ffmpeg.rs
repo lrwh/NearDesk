@@ -437,6 +437,9 @@ impl VideoEncoder for Codec {
     fn pixel_format(&self) -> PixelFormat {
         self.profile.1
     }
+    fn keyframe_restarts_pipeline(&self) -> bool {
+        true
+    }
     fn request_keyframe(&mut self) {
         self.pipe = None;
     }
@@ -762,6 +765,7 @@ fn videotoolbox_low_latency_arguments() {
         let mut cfg = EncoderConfig::low_latency_default(1280, 720);
         cfg.bitrate_bps = 6_000_000;
         let codec = Codec::new((kind, PixelFormat::Nv12), Device::Apple, cfg);
+        assert!(codec.keyframe_restarts_pipeline());
         let command = codec.encoder_command();
         let args = command
             .get_args()

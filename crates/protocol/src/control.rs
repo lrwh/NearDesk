@@ -171,4 +171,22 @@ pub enum ControlMessage {
     Disconnect {
         reason: String,
     },
+    /// Sent only on an explicit in-session quality change.
+    SetQuality {
+        max_width: u32,
+        max_height: u32,
+        bitrate_kbps: u32,
+    },
+}
+
+#[test]
+fn quality_message_is_appended_and_round_trips() {
+    let msg = ControlMessage::SetQuality {
+        max_width: 2560,
+        max_height: 1600,
+        bitrate_kbps: 10000,
+    };
+    let bytes = postcard::to_allocvec(&msg).unwrap();
+    assert_eq!(bytes[0], 13);
+    assert_eq!(postcard::from_bytes::<ControlMessage>(&bytes).unwrap(), msg);
 }
