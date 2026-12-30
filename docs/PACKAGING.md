@@ -2,9 +2,11 @@
 
 代打包 Mac 版请完成第 1 至 3 节。优先使用 Apple Silicon Mac 生成 arm64 包。Intel Mac 生成 x86_64 包，两者各自只含一个架构。本文提供操作步骤，macOS 构建和真机运行结果需由代打包人确认。
 
+x86_64 构建前请安装 NASM 并用 `nasm -v` 确认 PATH 生效，避免 OpenH264 静默回退到无汇编优化的实现。GitHub Actions 在打包后检查 x86_64 的 SSE2 或 Apple Silicon 的 NEON 符号。
+
 ## 1. 取得并核对源码
 
-请先确认有 [NearDesk 私有仓库](https://github.com/lrwh/NearDesk)的读取权限。Mac 同事请在终端先输入 `bash`，在新目录执行以下命令，再按第 2 节检查 Xcode 并打包。Windows 可用 Git Bash 获取源码。不要把凭据写入 URL。
+源码位于 [NearDesk 仓库](https://github.com/lrwh/NearDesk)。Mac 同事请在终端先输入 `bash`，在新目录执行以下命令，再按第 2 节检查 Xcode 并打包。Windows 可用 Git Bash 获取源码。不要把凭据写入 URL。
 
 ```bash
 git clone --branch main --single-branch https://github.com/lrwh/NearDesk.git NearDesk
@@ -22,7 +24,7 @@ grep 'name = "neardesk-app"' crates/app/Cargo.toml
 
 ## 2. 在 Mac 上编译、签名和归档
 
-请使用 macOS 14 或更高版本，安装完整 Xcode，打开应用完成首次设置并在设置中选择配套命令行工具。需要 Apple Swift 5.9+、SwiftPM、Clang 和 macOS SDK 14+。建议选择系统支持的较新 Xcode。ScreenCaptureKit 等依赖会编译 Swift 桥接库，仅安装独立命令行工具可能缺少所需组件。
+应用最低支持 macOS 14。构建机请安装完整 Xcode 26.3，打开应用完成首次设置并在设置中选择配套命令行工具。请使用配套的 Swift、SwiftPM、Clang 和 macOS 26 SDK，Metal 桥接代码需要新版 SDK 的类型声明。ScreenCaptureKit 等依赖会编译 Swift 桥接库，仅安装独立命令行工具可能缺少所需组件。
 
 在原生终端进入仓库根目录，执行以下检查。Apple Silicon 应显示 arm64 和 aarch64-apple-darwin，Intel 应显示 x86_64 和 x86_64-apple-darwin。若 Rosetta 检查输出 1，换用原生终端。
 
@@ -79,7 +81,7 @@ cargo --version
   test -s "$app/Contents/Resources/USER-GUIDE.md"
   codesign --verify --deep --strict --verbose=2 "$app"
   codesign -dv --verbose=4 "$app" 2>&1 | grep '^Signature=adhoc'
-  zip="NearDesk-0.1.0-macOS-$arch.zip"
+  zip="NearDesk-0.1.0-macos-$arch.zip"
   ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
   unzip -tq "$zip"
   shasum -a 256 "$zip" > "$zip.sha256"
@@ -133,7 +135,8 @@ $ErrorActionPreference = 'Stop'
 Remove-Item Env:CARGO_BUILD_TARGET, Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
 rustc -vV
 & .\packaging\windows\package-zip.ps1
-$zip = 'target\dist\NearDesk-windows.zip'
+$zip = 'target\dist\NearDesk-0.1.0-windows-x64.zip'
+Move-Item -LiteralPath 'target\dist\NearDesk-windows.zip' -Destination $zip -Force
 $dir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 Expand-Archive -LiteralPath $zip -DestinationPath $dir
 Get-ChildItem $dir

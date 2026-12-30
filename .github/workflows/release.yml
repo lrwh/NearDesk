@@ -1,0 +1,204 @@
+name: NearDesk packages
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: manifest
+        shell: python
+        run: |
+          import os, tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["workspace"]["package"]["version"]
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_NAME"] != "v" + version:
+              raise SystemExit(f"Expected tag v{version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+            package: neardesk_${{ needs.version.outputs.version }}_amd64.deb
+          - runner: macos-26
+            host: aarch64-apple-darwin
+            arch: arm64
+            package: NearDesk-${{ needs.version.outputs.version }}-macos-arm64.zip
+          - runner: macos-15-intel
+            host: x86_64-apple-darwin
+            arch: x86_64
+            package: NearDesk-${{ needs.version.outputs.version }}-macos-x86_64.zip
+          - runner: windows-latest
+            host: x86_64-pc-windows-msvc
+            package: NearDesk-${{ needs.version.outputs.version }}-windows-x64.zip
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: target/dist/${{ matrix.package }}
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check native stable Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustc -vV | tr -d '\r' | grep -Fx 'host: ${{ matrix.host }}'
+
+      - name: Build and check Ubuntu package
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm desktop-file-utils libx11-dev libxcb1-dev libxtst-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev
+          nasm -v
+          ./packaging/linux/package-deb.sh
+          dpkg-deb --info "$PACKAGE"
+          dpkg-deb --contents "$PACKAGE"
+          test "$(dpkg-deb -f "$PACKAGE" Architecture)" = amd64
+          test "$(dpkg-deb -f "$PACKAGE" Version)" = "${{ needs.version.outputs.version }}"
+          dpkg-deb -x "$PACKAGE" unpacked
+          desktop-file-validate unpacked/usr/share/applications/neardesk.desktop
+          file unpacked/usr/bin/neardesk | grep 'ELF 64-bit.*x86-64'
+          unpacked/usr/bin/neardesk --help
+
+      - name: Build, sign and check macOS app
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.arch }}
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+          ADHOC_SIGN: '1'
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          xcodebuild -version
+          xcrun --show-sdk-version
+          if [[ "$ARCH" == x86_64 ]]; then
+            brew install nasm
+            nasm -v
+          fi
+          ./packaging/macos/package-app.sh
+          app=target/dist/NearDesk.app
+          bin="$app/Contents/MacOS/neardesk"
+          file "$bin" | grep -F "Mach-O 64-bit executable $ARCH"
+          test "$(lipo -archs "$bin")" = "$ARCH"
+          codesign --verify --strict --verbose=2 "$app"
+          codesign -dv --verbose=4 "$app" 2>&1 | grep '^Signature=adhoc'
+          "$bin" --help
+          ditto -c -k --keepParent "$app" "$PACKAGE"
+          unzip -tq "$PACKAGE"
+
+      - name: Build and check Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          if ($LASTEXITCODE) { throw 'NASM installation failed' }
+          $env:Path = "$env:ProgramFiles\NASM;$env:Path"
+          nasm -v
+          ./packaging/windows/package-zip.ps1
+          Move-Item target/dist/NearDesk-windows.zip $env:PACKAGE
+          Expand-Archive -LiteralPath $env:PACKAGE -DestinationPath unpacked
+          foreach ($file in 'neardesk.exe','USER-GUIDE.md','README.md') {
+            if (!(Test-Path "unpacked/$file" -PathType Leaf)) { throw "Missing $file" }
+          }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path unpacked/neardesk.exe).Path)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw 'Expected AMD64 PE' }
+          ./unpacked/neardesk.exe --help
+          if ($LASTEXITCODE) { throw 'CLI smoke test failed' }
+
+      - name: Check OpenH264 assembly symbols
+        shell: bash
+        run: |
+          symbol=WelsI16x16LumaPredH_sse2
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            symbol=WelsI16x16LumaPredH_AArch64_neon
+          fi
+          # Cargo's build-script output layout varies across toolchain versions.
+          archive=libopenh264_common.a
+          nm_tool=nm
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            archive=openh264_common.lib
+            nm_tool="/c/Program Files/LLVM/bin/llvm-nm.exe"
+          fi
+          library=$(find target -type f -name "$archive")
+          echo "Checking $library"
+          test -s "$library"
+          "$nm_tool" "$library" > symbols.txt
+          grep -E " T _?${symbol}[[:space:]]*$" symbols.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.package }}
+          path: ${{ env.PACKAGE }}
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+      - name: Verify exact package set and generate checksums
+        shell: bash
+        run: |
+          mkdir dist
+          packages=(
+            "neardesk_${VERSION}_amd64.deb"
+            "NearDesk-$VERSION-macos-arm64.zip"
+            "NearDesk-$VERSION-macos-x86_64.zip"
+            "NearDesk-$VERSION-windows-x64.zip"
+          )
+          test "$(find artifacts -type f | wc -l)" -eq 4
+          for package in "${packages[@]}"; do
+            test -s "artifacts/$package/$package"
+            mv "artifacts/$package/$package" dist/
+          done
+          cd dist
+          sha256sum "${packages[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'NOTES'
+          NearDesk 支持跨平台远程协助、直连与中继。被控端逐次确认身份，可选择仅查看或允许控制。支持多屏切换、双向文本剪贴板、顶栏实时切换画质和 CAS 文字锐化。
+
+          ## 下载与校验
+
+          请从本仓库正式发布页下载对应平台的安装包与 SHA256SUMS.txt，在安装或解压前核对同名文件的哈希。Linux 使用 `sha256sum -c --ignore-missing SHA256SUMS.txt`，macOS 使用 `shasum -a 256 NearDesk-*.zip`，Windows PowerShell 使用 `Get-FileHash -Algorithm SHA256 NearDesk-*.zip`。若不一致，请勿运行。
+
+          ## 安装
+
+          - Ubuntu x64 在下载目录执行 `sudo apt install ./neardesk_${{ needs.version.outputs.version }}_amd64.deb`。中文缺字时执行 `sudo apt install fonts-noto-cjk`。
+          - macOS 14+ 按芯片选择 arm64 或 x86_64。应用使用 ad-hoc 临时签名，未经 Apple 公证。若系统拦截，只有在确认来源可信并核对哈希后，才可在解压目录执行 `xattr -dr com.apple.quarantine NearDesk.app`。移入应用程序，在隐私与安全性中授权屏幕录制和辅助功能，然后重启应用。
+          - Windows x64 解压后运行 neardesk.exe。程序未签名，SmartScreen 可能提示未知发布者，请先确认来源与哈希。
+          - 可选硬件编解码需要安装支持相应硬件的 FFmpeg 并加入 PATH，另需匹配的显卡驱动。
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md --draft=false --prerelease=false
