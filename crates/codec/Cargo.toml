@@ -16,3 +16,6 @@ neardesk-capture.workspace = true
 neardesk-protocol.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+openh264-sys2 = "0.9.10"

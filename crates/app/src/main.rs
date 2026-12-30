@@ -62,8 +62,8 @@ struct Options {
     height: u32,
     #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u16).range(1..=60))]
     fps: u16,
-    #[arg(long,default_value_t=4000,value_parser=clap::value_parser!(u32).range(250..=50000))]
-    bitrate_kbps: u32,
+    #[arg(long,value_parser=clap::value_parser!(u32).range(250..=50000))]
+    bitrate_kbps: Option<u32>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -88,7 +88,9 @@ fn main() -> anyhow::Result<()> {
             width: opts.width,
             height: opts.height,
             frames: opts.frames,
-            bitrate_kbps: opts.bitrate_kbps,
+            bitrate_kbps: opts
+                .bitrate_kbps
+                .unwrap_or(session::Quality::default().limits().2),
             relay_url: opts.relay_url,
         }))?;
         println!(
@@ -292,5 +294,16 @@ fn automation_never_authorizes_remote_host() {
             .unwrap()
             .swap_cmd_ctrl,
         Some(false)
+    );
+}
+
+#[test]
+fn cli_bitrate_is_an_explicit_override() {
+    assert_eq!(Options::try_parse_from(["app"]).unwrap().bitrate_kbps, None);
+    assert_eq!(
+        Options::try_parse_from(["app", "--bitrate-kbps", "300"])
+            .unwrap()
+            .bitrate_kbps,
+        Some(300)
     );
 }

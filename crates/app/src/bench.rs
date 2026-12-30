@@ -63,7 +63,7 @@ pub async fn run_headless_loopback_bench(opts: BenchOptions) -> Result<BenchRepo
     let frames = opts.frames.max(5);
     let width = (opts.width & !1).max(64);
     let height = (opts.height & !1).max(64);
-    let bitrate_bps = opts.bitrate_kbps.saturating_mul(1000).max(500_000);
+    let bitrate_bps = opts.bitrate_kbps.saturating_mul(1000).max(250_000);
 
     let origin = Instant::now();
 

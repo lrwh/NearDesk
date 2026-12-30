@@ -79,10 +79,10 @@ fn build_oh264_encoder(settings: EncoderConfig) -> Result<Encoder, CodecError> {
         .rate_control_mode(RateControlMode::Bitrate)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
         .skip_frames(true)
-        .adaptive_quantization(false)
+        .adaptive_quantization(true)
         .background_detection(false)
-        .complexity(Complexity::Low)
-        .qp(QpRange::new(16, 40))
+        .complexity(Complexity::Medium)
+        .qp(QpRange::new(10, 30))
         .intra_frame_period(IntraFramePeriod::from_num_frames(settings.intra_period))
         .vui(vui)
         .debug(false);
@@ -228,6 +228,9 @@ impl OpenH264Decoder {
 }
 
 impl VideoDecoder for OpenH264Decoder {
+    fn backend(&self) -> &'static str {
+        "OpenH264"
+    }
     fn codec_kind(&self) -> CodecKind {
         CodecKind::H264
     }
@@ -316,4 +319,30 @@ mod tests {
             .expect("decoded frame 2");
         assert_eq!(d2.seq, 2);
     }
+}
+
+#[test]
+fn native_encoder_settings_after_first_frame() {
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+    use openh264_sys2::{ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, MEDIUM_COMPLEXITY, SEncParamExt};
+    let mut encoder = OpenH264Encoder::new(EncoderConfig::low_latency_default(320, 180)).unwrap();
+    let frame = SyntheticCapturer::new(320, 180).capture_frame().unwrap();
+    assert!(encoder.encode(&frame).unwrap().unwrap().is_keyframe);
+    let mut params = SEncParamExt::default();
+    // SAFETY: the initialized encoder copies exactly one SEncParamExt into
+    // this aligned, writable buffer for the duration of GetOption.
+    let status = unsafe {
+        encoder.encoder.raw_api().get_option(
+            ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+            (&raw mut params).cast(),
+        )
+    };
+    assert_eq!(status, 0);
+    eprintln!(
+        "OpenH264 native QP {}..{}, complexity {}, AQ {}",
+        params.iMinQp, params.iMaxQp, params.iComplexityMode, params.bEnableAdaptiveQuant
+    );
+    assert_eq!(params.iComplexityMode, MEDIUM_COMPLEXITY);
+    // Bundled 0.9.10 clamps to GOM_MIN_QP_MODE and disables AQ in ParamValidation.
+    assert_eq!((params.iMinQp, params.iMaxQp), (12, 30));
 }

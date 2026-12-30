@@ -142,6 +142,7 @@ pub trait VideoEncoder: Send {
 
 /// Low-latency video decoder trait outputting GPU-uploadable planar frames.
 pub trait VideoDecoder: Send {
+    fn backend(&self) -> &'static str;
     fn codec_kind(&self) -> CodecKind;
     fn decode(&mut self, encoded: &EncodedFrame) -> Result<Option<DecodedFrame>, CodecError>;
 }

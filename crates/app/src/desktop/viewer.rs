@@ -176,7 +176,7 @@ impl Desktop {
         let overlay = if self.ui.diagnostics {
             let panel = Rect::from_min_size(
                 ui.max_rect().right_top() + vec2(-348., 52.),
-                vec2(336., 246.),
+                vec2(336., 302.),
             );
             Some(panel)
         } else if self.ui.displays {
@@ -203,7 +203,7 @@ impl Desktop {
                         render::Video::upload(&mut self.video, state, &f)
                     }
                     if let Some(video) = &self.video {
-                        let rect = video.paint(ui);
+                        let rect = video.paint(ui, &state.queue, self.ui.cas);
                         if fresh {
                             self.render.count += 1;
                             self.render.ms = now.elapsed().as_secs_f32() * 1000.;
@@ -264,12 +264,25 @@ impl Desktop {
                                 "过期 stale {}     跳过 skipped {}",
                                 t.dropped_stale_frames, t.skipped
                             ),
+                            format!(
+                                "本地解码  {}{}",
+                                t.decoder,
+                                if t.decoder_fallback {
+                                    "（已回退）"
+                                } else {
+                                    ""
+                                }
+                            ),
                             format!("覆盖 overwritten {}", self.latest.overwritten_count()),
                         ]
                         .iter()
                         .enumerate()
                         {
                             label(ui, 17., 57. + i as f32 * 26., line, 14., p.text);
+                        }
+                        label(ui, 17., 274., "文字锐化增强 (CAS)", 14., p.text);
+                        if switch(ui, rect(ui, 274., 262., 44., 24.), "live_cas", self.ui.cas) {
+                            self.ui.cas = !self.ui.cas;
                         }
                     } else {
                         let mut list = ui.new_child(UiBuilder::new().max_rect(r.shrink(12.)));

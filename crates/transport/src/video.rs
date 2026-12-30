@@ -1,7 +1,7 @@
 const MAX_READERS: usize = 16;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, VarInt};
@@ -86,6 +86,17 @@ impl VideoStreamSender {
         header: &VideoFrameHeader,
         payload: &[u8],
     ) -> Result<(), TransportError> {
+        self.send_tracked(header, payload, None).await
+    }
+
+    /// Set the optional batch flag only after the complete frame and FIN
+    /// have been queued to QUIC. Admission alone does not imply a write.
+    pub async fn send_tracked(
+        &mut self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+        written: Option<Arc<AtomicBool>>,
+    ) -> Result<(), TransportError> {
         let wire = encode_video_frame(header, payload)?;
         self.prune_finished();
 
@@ -142,6 +153,9 @@ impl VideoStreamSender {
             let write_future = async {
                 send_stream.write_all(&wire).await.ok()?;
                 send_stream.finish().ok()?;
+                if let Some(flag) = written {
+                    flag.store(true, Ordering::Release);
+                }
                 // finish only queues FIN. Retain the stream until ACK so congestion
                 // can still trigger a RESET_STREAM after the write was buffered.
                 match send_stream.stopped().await {
