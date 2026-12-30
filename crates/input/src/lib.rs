@@ -17,7 +17,7 @@ mod quartz;
 pub use enigo_backend::EnigoInjector as NativeInjector;
 pub use mock::{MockInjector, RecordedAction};
 #[cfg(target_os = "macos")]
-pub use quartz::{NativeInjector, accessibility_trusted};
+pub use quartz::{NativeInjector, accessibility_trusted, request_accessibility};
 
 /// Errors produced by input injection backends.
 #[derive(Debug, thiserror::Error)]

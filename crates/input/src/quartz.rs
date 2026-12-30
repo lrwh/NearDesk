@@ -9,16 +9,70 @@ use core_graphics::{
     geometry::CGPoint,
 };
 use neardesk_protocol::{MouseButton, PhysicalKey};
-use std::time::{Duration, Instant};
+use std::{
+    ffi::c_void,
+    time::{Duration, Instant},
+};
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanFalse: *const c_void;
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    static kAXTrustedCheckOptionPrompt: *const c_void;
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
 }
 
 pub fn accessibility_trusted() -> bool {
     // SAFETY: read-only process query without arguments or an authorization prompt.
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+fn check_accessibility(prompt: bool) -> bool {
+    // SAFETY: CoreFoundation and HIServices option constants are valid for the life
+    // of the process; CFDictionaryCreate retains the single key/value pair using the
+    // standard CFType callbacks, and the dictionary is released immediately after use.
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [if prompt {
+            kCFBooleanTrue
+        } else {
+            kCFBooleanFalse
+        }];
+        let options = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+        );
+        if options.is_null() {
+            return AXIsProcessTrusted() != 0;
+        }
+        let trusted = AXIsProcessTrustedWithOptions(options) != 0;
+        CFRelease(options);
+        trusted
+    }
+}
+
+pub fn request_accessibility() -> bool {
+    check_accessibility(true)
 }
 
 pub struct NativeInjector {
@@ -194,4 +248,9 @@ impl Drop for NativeInjector {
             let _ = self.key(key, false);
         }
     }
+}
+
+#[test]
+fn accessibility_options_query_matches_preflight() {
+    assert_eq!(check_accessibility(false), accessibility_trusted());
 }
