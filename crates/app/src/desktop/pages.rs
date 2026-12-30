@@ -8,13 +8,13 @@ impl Desktop {
             ui,
             0.,
             51.,
-            "网络与画质设置在下次建立会话时生效",
+            "网络与画质在下次连接生效，文字锐化即时生效",
             13.,
             p.sub,
         );
-        fill(ui, rect(ui, 0., 80., w, 142.), 12., p.card);
-        label(ui, 18., 108., "自定义中继地址", 15., p.text);
-        let r = rect(ui, 18., 131., w - 36., 44.);
+        fill(ui, rect(ui, 0., 68., w, 126.), 12., p.card);
+        label(ui, 18., 90., "自定义中继地址", 15., p.text);
+        let r = rect(ui, 18., 110., w - 36., 44.);
         fill(ui, r, 10., p.bg);
         let mut field = ui.new_child(UiBuilder::new().max_rect(r));
         if self.opts.no_relay {
@@ -29,16 +29,16 @@ impl Desktop {
                 .vertical_align(Align::Center),
         );
         outline(ui, r, 10., if a.has_focus() { BLUE } else { p.edge });
-        label(ui, 18., 198., "仅直连（不使用中继）", 14., p.text);
+        label(ui, 18., 174., "仅直连（不使用中继）", 14., p.text);
         if switch(
             ui,
-            rect(ui, w - 63., 186., 44., 24.),
+            rect(ui, w - 63., 162., 44., 24.),
             "direct",
             self.opts.no_relay,
         ) {
             self.opts.no_relay = !self.opts.no_relay
         }
-        label(ui, 0., 252., "默认映射策略", 15., p.text);
+        label(ui, 0., 222., "默认映射策略", 15., p.text);
         for (i, (name, mode)) in [
             ("跨系统自动", None),
             ("始终交换", Some(true)),
@@ -47,7 +47,7 @@ impl Desktop {
         .into_iter()
         .enumerate()
         {
-            let r = rect(ui, w - 302. + i as f32 * 102., 235., 98., 34.);
+            let r = rect(ui, w - 302. + i as f32 * 102., 205., 98., 34.);
             let a = hit(ui, r, name);
             let selected = self.opts.swap_cmd_ctrl == mode;
             fill(
@@ -65,30 +65,36 @@ impl Desktop {
                 self.opts.swap_cmd_ctrl = mode
             }
         }
-        label(ui, 0., 275., "Cmd ↔ Ctrl", 12., p.sub);
-        label(ui, 0., 294., "深色模式", 15., p.text);
-        if switch(ui, rect(ui, w - 44., 282., 44., 24.), "dark", self.ui.dark) {
+        label(ui, 0., 242., "Cmd ↔ Ctrl", 12., p.sub);
+        label(ui, 0., 263., "深色模式", 15., p.text);
+        if switch(ui, rect(ui, w - 44., 251., 44., 24.), "dark", self.ui.dark) {
             self.ui.theme(ui)
         }
-        label(ui, 0., 332., "控制时隐藏本地光标", 15., p.text);
+        label(ui, 0., 298., "控制时隐藏本地光标", 15., p.text);
         if switch(
             ui,
-            rect(ui, w - 44., 320., 44., 24.),
+            rect(ui, w - 44., 286., 44., 24.),
             "cursor",
             self.ui.hide_cursor,
         ) {
             self.ui.hide_cursor = !self.ui.hide_cursor;
         }
-        label(ui, 0., 376., "远程画质上限", 15., p.text);
+        label(ui, 0., 333., "文字锐化增强 (CAS)", 15., p.text);
+        if switch(ui, rect(ui, w - 44., 321., 44., 24.), "cas", self.ui.cas) {
+            self.ui.cas = !self.ui.cas;
+        }
+        label(ui, 0., 378., "远程画质", 15., p.text);
         use crate::session::Quality;
         for (i, (text, preset)) in [
-            ("流畅清晰 1920×1200", Quality::Balanced),
-            ("原画超清 4K", Quality::Ultra),
+            ("流畅", Quality::Balanced),
+            ("高清 · 推荐", Quality::Hd),
+            ("原画超清", Quality::Ultra),
         ]
         .into_iter()
         .enumerate()
         {
-            let r = rect(ui, w - 302. + i as f32 * 156., 359., 146., 34.);
+            let step = (w - 90.) / 3.;
+            let r = rect(ui, 90. + i as f32 * step, 354., step - 4., 48.);
             let a = hit(ui, r, text);
             let selected = self.ui.quality == preset;
             fill(
@@ -101,7 +107,16 @@ impl Desktop {
                     p.card
                 },
             );
-            centered(ui, r, text, 13., if selected { p.accent } else { p.text });
+            let color = if selected { p.accent } else { p.text };
+            centered(ui, r.translate(vec2(0., -10.)), text, 14., color);
+            let (width, height, rate) = preset.limits();
+            centered(
+                ui,
+                r.translate(vec2(0., 10.)),
+                &format!("{width}×{height} · {}M", rate / 1000),
+                12.,
+                color,
+            );
             if a.clicked() {
                 self.ui.quality = preset;
             }
@@ -132,14 +147,26 @@ impl Desktop {
                     .range(1..=60)
                     .suffix(" FPS"),
             );
-            label(ui, w / 2., 476., "码率上限", 14., p.text);
-            ui.put(
-                rect(ui, w / 2. + 74., 462., 125., 28.),
-                DragValue::new(&mut self.opts.bitrate_kbps)
-                    .range(250..=50000)
-                    .speed(50.)
-                    .suffix(" kbps"),
-            );
+            label(ui, w / 2., 476., "共享码率", 14., p.text);
+            let mut kbps = self.opts.bitrate_kbps.unwrap_or(0);
+            if ui
+                .put(
+                    rect(ui, w / 2. + 74., 462., 160., 28.),
+                    DragValue::new(&mut kbps)
+                        .range(0..=50000)
+                        .speed(50.)
+                        .custom_formatter(|v, _| {
+                            if v == 0. {
+                                "自动".into()
+                            } else {
+                                format!("{v:.0} kbps")
+                            }
+                        }),
+                )
+                .changed()
+            {
+                self.opts.bitrate_kbps = (kbps > 0).then_some(kbps.max(250));
+            }
             if check(
                 ui,
                 513.,

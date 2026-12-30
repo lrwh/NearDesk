@@ -26,6 +26,7 @@ impl egui_wgpu::CallbackTrait for Draw {
 
 pub struct Video {
     draw: Draw,
+    uniform: wgpu::Buffer,
     textures: [wgpu::Texture; 4],
     layout: (u32, u32, PixelFormat, ColorSpace),
 }
@@ -60,11 +61,15 @@ impl Video {
             u32::from(f.color_space == ColorSpace::Bt709Full),
             u32::from(target.is_srgb()),
             0,
+            f.width,
+            f.height,
+            f.width,
+            f.height,
         ];
         let uniform = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -116,6 +121,7 @@ impl Video {
         });
         Self {
             textures,
+            uniform,
             draw: Draw { pipeline, group },
             layout: (f.width, f.height, f.pixel_format, f.color_space),
         }
@@ -154,11 +160,41 @@ impl Video {
         }
     }
 
-    pub fn paint(&self, ui: &egui::Ui) -> egui::Rect {
+    fn output(&self, queue: &wgpu::Queue, width: u32, height: u32, cas: bool) {
+        queue.write_buffer(
+            &self.uniform,
+            12,
+            bytemuck::cast_slice(&[
+                u32::from(cas),
+                self.layout.0,
+                self.layout.1,
+                width.max(1),
+                height.max(1),
+            ]),
+        );
+    }
+
+    pub fn paint(&self, ui: &egui::Ui, queue: &wgpu::Queue, cas: bool) -> egui::Rect {
         let rect = crate::input_map::fit_video_rect(
             ui.available_rect_before_wrap(),
             self.layout.0,
             self.layout.1,
+        );
+        // Match egui's viewport rounding, including fractional DPI and origin.
+        let ppp = ui.ctx().pixels_per_point();
+        let screen = ui.ctx().viewport_rect().size() * ppp;
+        let viewport = egui::PaintCallbackInfo {
+            viewport: rect,
+            clip_rect: ui.clip_rect(),
+            pixels_per_point: ppp,
+            screen_size_px: [screen.x.round() as u32, screen.y.round() as u32],
+        }
+        .viewport_in_pixels();
+        self.output(
+            queue,
+            viewport.width_px as u32,
+            viewport.height_px as u32,
+            cas,
         );
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -204,61 +240,174 @@ async fn negotiated_444_to_shader() -> anyhow::Result<()> {
         let decoded = registry.decoder(profile, cfg)?.decode(&packet)?.unwrap();
         assert_eq!(decoded.u_plane.len(), 320 * 180);
         assert_eq!(decoded.v_plane.len(), 320 * 180);
-        let v = Video::new(&d, target, &decoded);
-        v.write(&q, &decoded);
-        let size = wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        };
-        let out = d.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: target,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let buffer = d.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 256,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let view = out.create_view(&Default::default());
-        let mut cmd = d.create_command_encoder(&Default::default());
-        {
-            let mut pass = cmd.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Default::default(),
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&v.draw.pipeline);
-            pass.set_bind_group(0, &v.draw.group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        cmd.copy_texture_to_buffer(
-            out.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: Default::default(),
-            },
-            size,
-        );
-        q.submit([cmd.finish()]);
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        d.poll(wgpu::PollType::wait_indefinitely())?;
-        let bytes = buffer.slice(..).get_mapped_range();
+        let bytes = readback(&d, &q, target, &decoded, (256, 144), true)?;
         eprintln!("{codec} {:?}", &bytes[..4]);
         assert!(bytes[0] > 220 && bytes[1] < 30 && bytes[2] < 30);
+    }
+    Ok(())
+}
+
+#[test]
+fn validate_cas_shader() {
+    use wgpu::naga::{front::wgsl, valid::*};
+    let module = wgsl::parse_str(include_str!("yuv_shader.wgsl")).unwrap();
+    Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .unwrap();
+}
+
+#[cfg(test)]
+fn readback(
+    d: &wgpu::Device,
+    q: &wgpu::Queue,
+    target: wgpu::TextureFormat,
+    decoded: &DecodedFrame,
+    (width, height): (u32, u32),
+    cas: bool,
+) -> anyhow::Result<Vec<u8>> {
+    assert!(width.is_multiple_of(64)); // RGBA rows aligned to 256 bytes
+    let v = Video::new(d, target, decoded);
+    v.write(q, decoded);
+    v.output(q, width, height, cas);
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let out = d.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: target,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let buffer = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(width * height * 4),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let view = out.create_view(&Default::default());
+    let mut cmd = d.create_command_encoder(&Default::default());
+    {
+        let mut pass = cmd.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Default::default(),
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&v.draw.pipeline);
+        pass.set_bind_group(0, &v.draw.group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    cmd.copy_texture_to_buffer(
+        out.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(width * 4),
+                ..Default::default()
+            },
+        },
+        size,
+    );
+    q.submit([cmd.finish()]);
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    d.poll(wgpu::PollType::wait_indefinitely())?;
+    let bytes = buffer.slice(..).get_mapped_range();
+
+    Ok(bytes.to_vec())
+}
+
+#[tokio::test]
+#[ignore = "requires a wgpu adapter"]
+async fn cas_gpu_readback() -> anyhow::Result<()> {
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+    use wgpu::TextureFormat::{Rgba8Unorm, Rgba8UnormSrgb};
+    let adapter = wgpu::Instance::default()
+        .request_adapter(&Default::default())
+        .await?;
+    eprintln!("adapter {:?}", adapter.get_info().name);
+    let (d, q) = adapter.request_device(&Default::default()).await?;
+    let source = SyntheticCapturer::new(448, 192).capture_frame()?;
+    let mut f = DecodedFrame::from_bgra_as_yuv444(&source, 0);
+    let render =
+        |frame: &DecodedFrame, target, size, cas| readback(&d, &q, target, frame, size, cas);
+    for format in [PixelFormat::Yuv444, PixelFormat::Nv12] {
+        f.pixel_format = format;
+        if format == PixelFormat::Nv12 {
+            f.uv_plane = [128, 128].repeat(448 * 192 / 4);
+            f.u_plane.clear();
+            f.v_plane.clear();
+        }
+        let mut flat = f.clone();
+        flat.y_plane.fill(63);
+        flat.u_plane.fill(102);
+        flat.v_plane.fill(240);
+        for pair in flat.uv_plane.chunks_exact_mut(2) {
+            pair.copy_from_slice(&[102, 240]);
+        }
+        for target in [Rgba8Unorm, Rgba8UnormSrgb] {
+            let test = |f: &DecodedFrame, size, cas| render(f, target, size, cas);
+            let red = test(&flat, (320, 137), true)?;
+            assert_eq!(red, test(&flat, (320, 137), false)?);
+            assert!(
+                red.chunks_exact(4)
+                    .all(|p| p[0] > 250 && p[1] < 4 && p[2] < 4)
+            );
+            assert_eq!(test(&f, (448, 192), true)?, test(&f, (448, 192), false)?);
+            for size in [(640, 274), (320, 137)] {
+                let off = test(&f, size, false)?;
+                let on = test(&f, size, true)?;
+                let changes = off
+                    .chunks_exact(4)
+                    .zip(on.chunks_exact(4))
+                    .filter(|(a, b)| a[0].abs_diff(b[0]) > 2)
+                    .count();
+                eprintln!(
+                    "{format:?} {target:?} {size:?}: {changes} changed pixels, red {:?}",
+                    &red[..4]
+                );
+                assert!(changes > 100);
+                if size.0 == 640 {
+                    // Contrast across adjacent pixels in the text rows, excluding color bars.
+                    let contrast = |data: &[u8]| -> u64 {
+                        data.chunks_exact(640 * 4)
+                            .skip(65)
+                            .take(130)
+                            .map(|row| {
+                                row.windows(5)
+                                    .step_by(4)
+                                    .map(|p| u64::from(p[0].abs_diff(p[4])))
+                                    .sum::<u64>()
+                            })
+                            .sum()
+                    };
+                    eprintln!("text contrast {} -> {}", contrast(&off), contrast(&on));
+                    assert!(contrast(&on) > contrast(&off));
+                }
+                if target == Rgba8Unorm
+                    && format == PixelFormat::Yuv444
+                    && let Some(dir) = std::env::var_os("NEARDESK_GPU_DUMP")
+                {
+                    for (name, bytes) in [("on", on), ("off", off)] {
+                        std::fs::write(
+                            std::path::Path::new(&dir)
+                                .join(format!("cas-{}x{}-{name}.rgba", size.0, size.1)),
+                            bytes,
+                        )?;
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

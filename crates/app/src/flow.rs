@@ -2,16 +2,42 @@
 use neardesk_transport::ConnectionStats;
 use std::time::{Duration, Instant};
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 #[derive(Default)]
 pub struct Activity {
-    until: Option<Instant>,
+    last: Option<Instant>,
+    written: Arc<AtomicBool>,
 }
+
 impl Activity {
     pub fn transmit(&mut self, now: Instant, changed: bool, input: bool) -> bool {
         if changed || input {
-            self.until = Some(now + Duration::from_millis(100));
+            if self
+                .last
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200))
+            {
+                // Late completions from the previous burst cannot arm this one.
+                self.written = Arc::default();
+            }
+            self.last = Some(now);
         }
-        self.until.is_some_and(|end| now < end)
+        self.last
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(100))
+    }
+    pub fn batch(&self) -> Arc<AtomicBool> {
+        self.written.clone()
+    }
+    pub fn refine(&self, now: Instant) -> bool {
+        self.last
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(200))
+            && self.written.load(Ordering::Acquire)
+    }
+    pub fn refined(&mut self) {
+        self.last = None;
     }
 }
 
@@ -59,9 +85,9 @@ impl Abr {
             return None;
         }
         let next = if self.pressure > 0.45 {
-            (self.current * 3 / 4).max(250_000)
+            (self.current * 3 / 4).max(800_000.min(self.ceiling))
         } else if self.pressure < 0.08 && self.elapsed >= 10 && sent > 10 {
-            (self.current * 9 / 8).min(self.ceiling)
+            (self.current * 5 / 4).min(self.ceiling)
         } else {
             return None;
         };
@@ -104,6 +130,58 @@ mod tests {
         assert!(bytes * 8 / 10 < 100_000 && count <= 20);
         assert!(gate.transmit(start + Duration::from_secs(12), false, true));
         assert!(gate.transmit(start + Duration::from_secs(13), true, false));
+    }
+    #[test]
+    fn one_idle_idr_only_after_a_written_burst() {
+        let mut gate = Activity::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        assert!(gate.transmit(t, true, false));
+        let stale = gate.batch();
+        assert!(!gate.refine(at(200)));
+        assert!(gate.transmit(at(300), false, true));
+        stale.store(true, Ordering::Release);
+        assert!(!gate.refine(at(500)));
+        let mut cap = SyntheticCapturer::new(320, 180).with_static_mode(true);
+        let mut enc = OpenH264Encoder::new(EncoderConfig::low_latency_default(320, 180)).unwrap();
+        let frame = cap.capture_frame().unwrap();
+        assert!(gate.transmit(at(600), true, false));
+        assert!(enc.encode(&frame).unwrap().is_some());
+        gate.batch().store(true, Ordering::Release);
+        assert!(gate.transmit(at(670), false, true));
+        assert!(!gate.refine(at(869)));
+        assert!(gate.refine(at(870)));
+        enc.request_keyframe();
+        assert!(enc.encode(&frame).unwrap().unwrap().is_keyframe);
+        gate.refined();
+        for i in 871..60_000 {
+            assert!(!gate.transmit(at(i), false, false) && !gate.refine(at(i)));
+        }
+    }
+
+    #[test]
+    fn abr_floor_and_fast_recovery() {
+        for ceiling in [250_000, 700_000, 4_000_000] {
+            let mut abr = Abr::new(ceiling);
+            let mut s = ConnectionStats {
+                bytes: 0,
+                sent: 0,
+                lost: 0,
+                path_kind: neardesk_transport::ConnectionPathKind::Direct,
+                rtt_ms: None,
+            };
+            for i in 1..=60 {
+                s.sent += 100;
+                abr.sample(&s, i);
+            }
+            let floor = ceiling.min(800_000);
+            assert_eq!(abr.current, floor);
+            for _ in 0..10 {
+                s.sent += 100;
+                abr.sample(&s, 60);
+            }
+            assert_eq!(abr.current, (floor * 5 / 4).min(ceiling));
+        }
     }
     #[test]
     fn sustained_congestion_then_recovery() {

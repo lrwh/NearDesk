@@ -3,10 +3,76 @@ use crate::{DecodedFrame, EncodedFrame};
 use neardesk_capture::CapturedFrame;
 use std::{
     io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+fn resolve_binary(name: &str) -> PathBuf {
+    let override_path =
+        std::env::var_os(format!("NEARDESK_{}", name.to_ascii_uppercase())).map(PathBuf::from);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).filter(|p| !p.as_os_str().is_empty());
+    let fallback = if cfg!(target_os = "macos") {
+        &["/opt/homebrew/bin", "/usr/local/bin"][..]
+    } else {
+        &[]
+    };
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    find_binary(&file, override_path, dirs, fallback, |p| {
+        let Ok(meta) = p.metadata() else { return false };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        meta.is_file()
+    })
+    .unwrap_or_else(|| PathBuf::from(file))
+}
+
+fn find_binary(
+    file: &str,
+    override_path: Option<PathBuf>,
+    dirs: impl Iterator<Item = PathBuf>,
+    fallback: &[&str],
+    available: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    override_path
+        .into_iter()
+        .chain(
+            dirs.chain(fallback.iter().map(PathBuf::from))
+                .map(|d| d.join(file)),
+        )
+        .find(|p| available(p))
+}
+
+#[test]
+fn binary_precedence_and_fallback() {
+    for file in ["ffmpeg", "ffprobe"] {
+        let paths = [
+            "/custom",
+            "/path1",
+            "/path2",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+        .map(|dir| Path::new(dir).join(file));
+        for i in 0..=paths.len() {
+            let result = find_binary(
+                file,
+                Some(paths[0].clone()),
+                ["/path1", "/path2"].into_iter().map(PathBuf::from),
+                &["/opt/homebrew/bin", "/usr/local/bin"],
+                |p| paths[i..].iter().any(|x| x == p),
+            );
+            assert_eq!(result.as_ref(), paths.get(i));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Device {
@@ -186,7 +252,7 @@ impl Codec {
         )
     }
     fn command(&self) -> Command {
-        let mut c = Command::new("ffmpeg");
+        let mut c = Command::new(resolve_binary("ffmpeg"));
         c.args([
             "-v",
             "error",
@@ -207,6 +273,11 @@ impl Codec {
         if self.pipe.is_some() {
             return Pipe::exchange(&mut self.pipe, raw);
         }
+        let c = self.encoder_command();
+        self.pipe = Some(Pipe::start(c, None)?);
+        Pipe::exchange(&mut self.pipe, raw)
+    }
+    fn encoder_command(&self) -> Command {
         let (codec, pix) = self.format();
         let mut c = self.command();
         c.args([
@@ -260,6 +331,10 @@ impl Codec {
                 "0",
                 "-realtime",
                 "1",
+                "-maxrate",
+                &self.cfg.bitrate_bps.to_string(),
+                "-bufsize",
+                &(self.cfg.bitrate_bps / 2).to_string(),
             ]),
             Device::Nvidia => c.args([
                 "-c:v",
@@ -291,8 +366,7 @@ impl Codec {
             "tee",
             &format!("[f=framecrc:flush_packets=1]pipe:2|[f={codec}:flush_packets=1]pipe:1"),
         ]);
-        self.pipe = Some(Pipe::start(c, None)?);
-        Pipe::exchange(&mut self.pipe, raw)
+        c
     }
     fn expand(&mut self, data: &[u8], size: usize) -> Option<Vec<u8>> {
         // An AUD ends this AU in the parser. A local filler NAL spans FFmpeg's
@@ -400,6 +474,14 @@ impl VideoEncoder for Codec {
 }
 
 impl VideoDecoder for Codec {
+    fn backend(&self) -> &'static str {
+        match self.device {
+            Device::Vaapi(_) => "FFmpeg VAAPI",
+            Device::Apple => "FFmpeg VideoToolbox",
+            Device::Nvidia => "FFmpeg CUDA",
+            Device::Reference => "FFmpeg CPU",
+        }
+    }
     fn codec_kind(&self) -> CodecKind {
         self.profile.0
     }
@@ -451,7 +533,7 @@ fn verified(profile: Profile, device: Device, cfg: EncoderConfig) -> bool {
         return false;
     };
     c.pipe = None;
-    let mut probe = Command::new("ffprobe");
+    let mut probe = Command::new(resolve_binary("ffprobe"));
     probe.args([
         "-v",
         "error",
@@ -575,7 +657,7 @@ fn sustained_vaapi() {
         60. / start.elapsed().as_secs_f64()
     );
     assert_eq!(keys, [0]);
-    let mut probe = Command::new("ffprobe");
+    let mut probe = Command::new(resolve_binary("ffprobe"));
     probe.args([
         "-v",
         "error",
@@ -669,4 +751,33 @@ fn blocked_writer_shares_four_second_deadline() {
     assert!(Pipe::exchange(&mut pipe, vec![1; 1048576].into()).is_none());
     assert!(pipe.is_none());
     assert!((Duration::from_secs(4)..Duration::from_secs(7)).contains(&start.elapsed()));
+}
+
+#[test]
+fn videotoolbox_low_latency_arguments() {
+    for (kind, name) in [
+        (CodecKind::Hevc, "hevc_videotoolbox"),
+        (CodecKind::H264, "h264_videotoolbox"),
+    ] {
+        let mut cfg = EncoderConfig::low_latency_default(1280, 720);
+        cfg.bitrate_bps = 6_000_000;
+        let codec = Codec::new((kind, PixelFormat::Nv12), Device::Apple, cfg);
+        let command = codec.encoder_command();
+        let args = command
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        for pair in [
+            ["-c:v", name],
+            ["-bf", "0"],
+            ["-allow_sw", "0"],
+            ["-realtime", "1"],
+            ["-b:v", "6000000"],
+            ["-maxrate", "6000000"],
+            ["-bufsize", "3000000"],
+        ] {
+            assert!(args.windows(2).any(|a| a == pair), "{pair:?}");
+        }
+        assert_eq!(codec.backend(), "FFmpeg VideoToolbox");
+    }
 }

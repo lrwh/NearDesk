@@ -70,6 +70,10 @@ pub struct SessionTelemetry {
     pub kbps: f32,
     pub encode_ms: f32,
     pub decode_ms: f32,
+    pub decoder: &'static str,
+    pub decoder_fallback: bool,
+    #[cfg(test)]
+    refinements: u32,
     pub displays: Vec<(u32, String)>,
     pub selected: u32,
     pub skipped: u64,
@@ -115,6 +119,10 @@ impl Default for SessionTelemetry {
             kbps: 0.,
             encode_ms: 0.,
             decode_ms: 0.,
+            decoder: "等待首帧",
+            decoder_fallback: false,
+            #[cfg(test)]
+            refinements: 0,
             displays: vec![],
             selected: 0,
             skipped: 0,
@@ -142,22 +150,42 @@ pub struct HostOptions {
     pub synthetic_width: u32,
     pub synthetic_height: u32,
     pub target_fps: u16,
-    pub bitrate_kbps: u32,
+    pub bitrate_kbps: Option<u32>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
-    #[default]
     Balanced,
+    #[default]
+    Hd,
     Ultra,
 }
 
 impl Quality {
+    pub fn limits(self) -> (u32, u32, u32) {
+        match self {
+            Self::Balanced => (1920, 1200, 6000),
+            Self::Hd => (2560, 1600, 10000),
+            Self::Ultra => (3840, 2160, 16000),
+        }
+    }
+
+    // Match advertised caps, never the actual desktop size or orientation.
+    fn ceiling(caps: &neardesk_protocol::Capabilities, override_kbps: Option<u32>) -> u32 {
+        let preset = [Self::Balanced, Self::Hd, Self::Ultra]
+            .into_iter()
+            .find(|q| {
+                let (w, h, _) = q.limits();
+                (w, h) == (caps.max_width, caps.max_height)
+            })
+            .unwrap_or_default();
+        override_kbps
+            .unwrap_or(preset.limits().2)
+            .saturating_mul(1000)
+    }
+
     fn limit(self, mut caps: neardesk_protocol::Capabilities) -> neardesk_protocol::Capabilities {
-        let (w, h) = match self {
-            Self::Balanced => (1920, 1200),
-            Self::Ultra => (3840, 2160),
-        };
+        let (w, h, _) = self.limits();
         caps.max_width = caps.max_width.min(w);
         caps.max_height = caps.max_height.min(h);
         caps
@@ -894,7 +922,7 @@ async fn run_host_peer_loop(
     // 4. Capture -> Encode -> QUIC uni-stream loop
     let mut enc_cfg = EncoderConfig::low_latency_default(negotiated.width, negotiated.height);
     enc_cfg.target_fps = negotiated.target_fps;
-    enc_cfg.bitrate_bps = opts.bitrate_kbps.saturating_mul(1000).max(500_000);
+    enc_cfg.bitrate_bps = Quality::ceiling(&req.capabilities, opts.bitrate_kbps);
     enc_cfg.pixel_format = negotiated.pixel_format;
     let mut profile = (negotiated.codec, negotiated.pixel_format);
     let mut software_active = false;
@@ -952,28 +980,35 @@ async fn run_host_peer_loop(
                     tracing::warn!(id, "display encoder probe failed; keeping old display");
                     continue;
                 };
-                if capturer
-                    .configure(id, params.width, params.height, params.target_fps)
-                    .is_ok()
-                {
-                    negotiated = params;
-                    enc_cfg = next_cfg;
-                    encoder = new_encoder;
-                    geometry.send_replace((id, geometry_for(capturer.input_bounds())));
-                    pli_flag.store(true, Ordering::Release);
-                    {
-                        let mut t = telemetry.lock();
-                        t.selected = id;
-                        t.width = negotiated.width;
-                        t.height = negotiated.height;
-                    }
-                    updates
-                        .send(ControlMessage::Displays {
-                            items: items.clone(),
-                            selected: id,
-                        })
-                        .await?;
+                let (returned, configured) = tokio::task::spawn_blocking(move || {
+                    let result =
+                        capturer.configure(id, params.width, params.height, params.target_fps);
+                    (capturer, result)
+                })
+                .await?;
+                capturer = returned;
+                if let Err(error) = configured {
+                    tracing::warn!(id, %error, "display configuration failed; keeping old display");
+                    continue;
                 }
+                gate = Activity::default();
+                negotiated = params;
+                enc_cfg = next_cfg;
+                encoder = new_encoder;
+                geometry.send_replace((id, geometry_for(capturer.input_bounds())));
+                pli_flag.store(true, Ordering::Release);
+                {
+                    let mut t = telemetry.lock();
+                    t.selected = id;
+                    t.width = negotiated.width;
+                    t.height = negotiated.height;
+                }
+                updates
+                    .send(ControlMessage::Displays {
+                        items: items.clone(),
+                        selected: id,
+                    })
+                    .await?;
             }
         }
         let force = pli_flag.swap(false, Ordering::AcqRel);
@@ -985,24 +1020,27 @@ async fn run_host_peer_loop(
                 encoder.set_bitrate_bps(bps)?;
             }
             let frame = capturer.capture_frame()?;
-            let output =
-                if gate.transmit(Instant::now(), frame.changed, force || active || downgrade) {
-                    let frame = fit_frame(frame, enc_cfg.width, enc_cfg.height)?;
-                    if force {
-                        encoder.request_keyframe();
-                    }
-                    let start = Instant::now();
-                    let result = encode_with_fallback(
-                        &mut encoder,
-                        &frame,
-                        enc_cfg,
-                        downgrade,
-                        &mut software_active,
-                    )?;
-                    result.map(|e| (e, start.elapsed().as_secs_f32() * 1000.))
-                } else {
-                    None
-                };
+            // Static capturers return the last buffer with changed=false.
+            let now = Instant::now();
+            let dynamic = gate.transmit(now, frame.changed, active);
+            let refine = gate.refine(now);
+            let output = if dynamic || refine || force || downgrade {
+                let frame = fit_frame(frame, enc_cfg.width, enc_cfg.height)?;
+                if force || refine {
+                    encoder.request_keyframe();
+                }
+                let start = Instant::now();
+                let result = encode_with_fallback(
+                    &mut encoder,
+                    &frame,
+                    enc_cfg,
+                    downgrade,
+                    &mut software_active,
+                )?;
+                result.map(|e| (e, start.elapsed().as_secs_f32() * 1000., dynamic, refine))
+            } else {
+                None
+            };
             Ok::<_, anyhow::Error>((capturer, encoder, output, gate, software_active))
         })
         .await??;
@@ -1017,7 +1055,7 @@ async fn run_host_peer_loop(
             t.codec = profile.0;
             t.pixel_format = profile.1;
         }
-        if let Some((encoded, ms)) = output {
+        if let Some((encoded, ms, dynamic, refine)) = output {
             encode_ms = ms;
             bytes += encoded.data.len();
             let header = VideoFrameHeader {
@@ -1032,7 +1070,17 @@ async fn run_host_peer_loop(
             };
             window.update(stats_handle.stats().rtt_ms, frame_interval);
             video_tx.tune(window);
-            video_tx.send_frame(&header, &encoded.data).await?;
+            video_tx
+                .send_tracked(&header, &encoded.data, dynamic.then(|| gate.batch()))
+                .await?;
+            if refine {
+                #[cfg(test)]
+                {
+                    assert!(encoded.is_keyframe);
+                    telemetry.lock().refinements += 1;
+                }
+                gate.refined();
+            }
 
             seq += 1;
             fps_frames += 1;
@@ -1551,6 +1599,8 @@ fn decode_loop(
                 {
                     let mut t = metrics.lock();
                     t.codec = profile.0;
+                    t.decoder = decoder.backend();
+                    t.decoder_fallback = fallback;
                     t.decode_ms = started.elapsed().as_secs_f32() * 1000.;
                     t.width = w;
                     t.height = h;
@@ -1655,7 +1705,7 @@ mod tests {
                 synthetic_width: 320,
                 synthetic_height: 180,
                 target_fps: 15,
-                bitrate_kbps: 2000,
+                bitrate_kbps: Some(2000),
             },
             Arc::new(|| {}),
         )
@@ -1973,7 +2023,7 @@ mod tests {
                 synthetic_width: 1280,
                 synthetic_height: 720,
                 target_fps: 60,
-                bitrate_kbps: 2000,
+                bitrate_kbps: Some(2000),
             },
             Arc::new(|| {}),
         );
@@ -2019,11 +2069,19 @@ mod tests {
             let before = host.snapshot().sent_bytes;
             assert!(before > 0);
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let bits_per_sec = (host.snapshot().sent_bytes - before) * 8 / 3;
+            let end = host.snapshot().sent_bytes;
             eprintln!(
-                "idle QUIC {bits_per_sec} bit/s, {} frames in 3 seconds",
+                "QUIC (2–9 s) {} bit/s, {} frames",
+                (end - initial) * 8 / 7,
                 slot.generation() - frames
             );
+            let bits_per_sec = (end - before) * 8 / 3;
+            eprintln!(
+                "idle QUIC (6–9 s) {bits_per_sec} bit/s, {} frames since 2 s",
+                slot.generation() - frames
+            );
+            eprintln!("idle IDRs before wakeup: {}", host.snapshot().refinements);
+            assert_eq!(host.snapshot().refinements, 1);
             assert!(bits_per_sec < 100_000);
             assert_eq!(slot.generation(), frames);
             // Bypass the client's UI guard. Even a current epoch must not
@@ -2074,7 +2132,7 @@ mod tests {
                 synthetic_width: 320,
                 synthetic_height: 180,
                 target_fps: 15,
-                bitrate_kbps: 2000,
+                bitrate_kbps: Some(2000),
             },
             Arc::new(|| {}),
         );
@@ -2206,7 +2264,16 @@ fn quality_limits_video_independently_of_logical_input() {
         (n.width, n.height)
     };
     let video = negotiate(Quality::default(), 3840, 2400);
-    assert_eq!(video, (1920, 1200));
+    assert_eq!(video, (2560, 1600));
+    for (q, rate) in [
+        (Quality::Balanced, 6000),
+        (Quality::default(), 10000),
+        (Quality::Ultra, 16000),
+    ] {
+        let caps = q.limit(Capabilities::software());
+        assert_eq!(Quality::ceiling(&caps, None), rate * 1000);
+        assert_eq!(Quality::ceiling(&caps, Some(250)), 250_000);
+    }
     println!(
         "packed BGRA bytes {} -> {}",
         3840 * 2400 * 4,
