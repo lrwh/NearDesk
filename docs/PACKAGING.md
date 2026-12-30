@@ -58,9 +58,16 @@ cargo --version
   test "$(rustc -vV | awk '/^host:/ {print $2}')" = "$host"
   mkdir -p target/dist
   out=$(mktemp -d "$PWD/target/dist/mac.XXXXXX")
-  NEARDESK_DIST="$out" ADHOC_SIGN=1 bash packaging/macos/package-app.sh
+  version=$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)
+  NEARDESK_DIST="$out" ./packaging/macos/package-dmg.sh
   cd "$out"
-  app=NearDesk.app
+  dmg="NearDesk-$version-macos-$arch.dmg"
+  hdiutil verify "$dmg"
+  mount=$(mktemp -d)
+  hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
+  trap 'hdiutil detach "$mount"' EXIT
+  test "$(readlink "$mount/Applications")" = /Applications
+  app="$mount/NearDesk.app"
   bin="$app/Contents/MacOS/neardesk"
   plist="$app/Contents/Info.plist"
   test -x "$bin"
@@ -73,27 +80,24 @@ cargo --version
   test "$(field CFBundleExecutable)" = neardesk
   test "$(field CFBundleIdentifier)" = org.neardesk.desktop
   test "$(field CFBundlePackageType)" = APPL
-  test "$(field CFBundleShortVersionString)" = 0.1.0
-  test "$(field CFBundleVersion)" = 0.1.0
+  test "$(field CFBundleShortVersionString)" = "$version"
+  test "$(field CFBundleVersion)" = "$version"
   test "$(field LSMinimumSystemVersion)" = 14.0
   test -n "$(field NSScreenCaptureUsageDescription)"
   test -s "$app/Contents/Resources/NearDesk.icns"
   test -s "$app/Contents/Resources/USER-GUIDE.md"
   codesign --verify --deep --strict --verbose=2 "$app"
   codesign -dv --verbose=4 "$app" 2>&1 | grep '^Signature=adhoc'
-  zip="NearDesk-0.1.0-macos-$arch.zip"
-  ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
-  unzip -tq "$zip"
-  shasum -a 256 "$zip" > "$zip.sha256"
-  shasum -a 256 -c "$zip.sha256"
-  cat "$zip.sha256"
+  "$bin" --help
+  shasum -a 256 "$dmg" > "$dmg.sha256"
+  shasum -a 256 -c "$dmg.sha256"
   echo "归档验证完成，架构 $arch，输出目录 $PWD"
 )
 ```
 
 ## 3. 回传与排错
 
-看到「归档验证完成」后，私下回传输出目录中的 ZIP 和对应的 .sha256 文件，注明架构、提交号、macOS 版本以及是否实际启动过。接收者将两份文件放在同一目录，执行 `shasum -a 256 -c 文件名.zip.sha256`，核对成功后解压。此包仅有本机 ad-hoc 临时签名，未经 Apple 公证。系统拦截时请暂停，核实来源与签名，勿关闭系统安全保护。
+看到「归档验证完成」后，私下回传输出目录中的 DMG 和对应的 .sha256 文件，注明架构、提交号、macOS 版本以及是否实际启动过。接收者将两份文件放在同一目录，执行 `shasum -a 256 -c 文件名.dmg.sha256`。双击对应芯片的 `NearDesk-0.1.0-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.0-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「隐私与安全性」授权屏幕录制和辅助功能，完全退出并重启应用。
 
 - 找不到 Swift、SDK 或框架时，检查 `xcode-select -p` 及 Xcode 首次设置。若安装了多套 Xcode，可在当前终端设置 `DEVELOPER_DIR` 指向选定 Xcode 的 Contents/Developer。
 - 架构不符或找不到 Release 二进制时，核对原生工具链，检查 Cargo 配置是否自定义了 build.target 或输出路径。不要拿 debug 文件替代。
@@ -128,24 +132,16 @@ cargo --version
 
 ## 5. Windows x64
 
-在 x64 Native Tools 开发环境打开 PowerShell，准备 Visual Studio C++ 桌面构建工具、Windows SDK、x86_64-pc-windows-msvc Rust 工具链和 Compress-Archive。进入仓库根目录。脚本默认用 --locked --release 和 hwcodec 构建，覆盖同名 ZIP，请先保留需要的旧包。
+在 x64 Native Tools 开发环境打开 PowerShell，准备 Visual Studio C++ 桌面构建工具、Windows SDK、x86_64-pc-windows-msvc Rust 工具链、NASM 和 Inno Setup 6（6.3 以上）。脚本在 PATH 和 Program Files (x86) 中查找 ISCC.exe，缺失时尝试通过 Chocolatey 安装。请先备份同名产物。
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-Remove-Item Env:CARGO_BUILD_TARGET, Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
-rustc -vV
-& .\packaging\windows\package-zip.ps1
-$zip = 'target\dist\NearDesk-0.1.0-windows-x64.zip'
-Move-Item -LiteralPath 'target\dist\NearDesk-windows.zip' -Destination $zip -Force
-$dir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
-Expand-Archive -LiteralPath $zip -DestinationPath $dir
-Get-ChildItem $dir
-$exe = Join-Path $dir 'neardesk.exe'
-dumpbin /headers $exe | Select-String 'machine'
-dumpbin /dependents $exe
-& $exe --help
-if ($LASTEXITCODE -ne 0) { throw '启动检查失败' }
-Get-FileHash -Algorithm SHA256 $zip
+./packaging/windows/package-installer.ps1
+Get-FileHash -Algorithm SHA256 target/dist/NearDesk-*-windows-x64-setup.exe
+dumpbin /headers target/release/neardesk.exe
 ```
 
-确认 ZIP 含 neardesk.exe、README.md 和 USER-GUIDE.md，机器类型为 8664 (x64)。检查依赖是否在目标机可用，尤其是 Visual C++ 运行库。请在干净的目标机解压试运行后再标记已验证。
+确认机器类型为 8664 (x64)，子系统为 Windows GUI。双击 `NearDesk-0.1.0-windows-x64-setup.exe` 按向导安装。默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。在干净的目标机检查开始菜单、可选桌面快捷方式和安装目录中的 neardesk.exe、README.md、USER-GUIDE.md、unins000.exe。用 PowerShell 执行 `./neardesk.exe --help | Out-Host`，确认有帮助文本并检查退出码。通过「应用和功能」卸载并确认安装目录已清除。
+
+## 6. 自动验证与发布
+
+版本来自 Cargo.toml。PR 和手动运行仅验证并上传四个安装包及 SHA256SUMS.txt。只有与工作区版本一致的 v 标签推送才在校验通过后发布这五个文件。原生运行器检查 Linux deb、两个挂载后的单架构 DMG、Windows 静默安装与卸载以及 OpenH264 汇编符号。桌面交互、系统权限和安全提示仍需真机确认。

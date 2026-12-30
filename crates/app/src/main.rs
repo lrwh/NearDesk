@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod bench;
 mod clipboard;
 mod desktop;
@@ -67,6 +72,17 @@ struct Options {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: the documented sentinel needs no handles. A desktop launch
+        // has no parent console, and debug builds may already have one.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
     let opts = Options::parse();
     tracing_subscriber::fmt()
         .with_env_filter(

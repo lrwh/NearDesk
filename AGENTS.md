@@ -25,7 +25,7 @@ cargo check --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-- 按[三端打包指南](docs/PACKAGING.md)使用 Linux 的 `packaging/linux/package-deb.sh`、macOS 的 `packaging/macos/package-app.sh` 或 Windows 的 `packaging/windows/package-zip.ps1`。分别记录构建架构、包内容、校验值和目标系统实测结果。交叉编译、脚本语法或占位包结构检查不能证明原生启动、签名和系统权限正常。
+- 按[三端打包指南](docs/PACKAGING.md)使用 Linux 的 `packaging/linux/package-deb.sh`、macOS 的 `packaging/macos/package-dmg.sh` 或 Windows 的 `packaging/windows/package-installer.ps1`。分别记录构建架构、包内容、校验值和目标系统实测结果。交叉编译、脚本语法或占位包结构检查不能证明原生启动、签名和系统权限正常。
 
 ## 远程协助安全
 
