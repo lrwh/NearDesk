@@ -63,11 +63,11 @@ cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --w
 
 参阅[安装、权限和三端联调指南](docs/USER-GUIDE.md)与[连接授权与剪贴板同步测试](docs/M3-VALIDATION.md)。请在两端使用相同版本的 NearDesk。核对主控 NodeId，再选择允许控制、仅查看或拒绝。顶部可一键断开或切换权限。控制模式默认双向同步新复制的 UTF-8 文本（每条最多 1 MiB），处理敏感信息前取消勾选。仅查看或任一端关闭时双方暂停。主控工具栏可切换 Cmd ↔ Ctrl，跨 macOS 默认开启，CLI 用 `--swap-cmd-ctrl false` 关闭。`--auto-accept` 仅可配合进程内合成回环基准，桌面连接始终需要确认。
 
-各平台在源码根目录执行对应脚本，产物在 `target/dist`，默认使用本机构建的 release 版本。
+以下以 0.1.0 为例，实际文件名以发布页为准。自行打包时在源码根目录执行对应脚本，产物在 `target/dist`，默认使用本机构建的 release 版本。
 
 - Ubuntu 24.04 及以上运行 `./packaging/linux/package-deb.sh`，用 `sudo apt install ./target/dist/neardesk_0.1.0_amd64.deb` 安装 x64 包，中文缺字时安装 `fonts-noto-cjk`。
-- macOS 14+ 运行 `ADHOC_SIGN=1 ./packaging/macos/package-app.sh`，省略环境变量可跳过临时签名。发布包按芯片选择 `NearDesk-0.1.0-macos-arm64.zip` 或 `NearDesk-0.1.0-macos-x86_64.zip`。
-- Windows PowerShell 运行 `./packaging/windows/package-zip.ps1`，发布包为 `NearDesk-0.1.0-windows-x64.zip`，解压后启动 neardesk.exe。
+- macOS 14+ 双击对应芯片的 `NearDesk-0.1.0-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.0-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「隐私与安全性」授权屏幕录制和辅助功能，然后完全退出并重启应用。自行构建运行 `./packaging/macos/package-dmg.sh`。
+- Windows x64 双击 `NearDesk-0.1.0-windows-x64-setup.exe` 按向导安装。默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。自行构建在 PowerShell 运行 `./packaging/windows/package-installer.ps1`。
 
 ## 画质和性能
 
