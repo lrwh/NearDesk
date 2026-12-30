@@ -39,7 +39,7 @@ jobs:
           - runner: ubuntu-24.04
             host: x86_64-unknown-linux-gnu
             package: neardesk_${{ needs.version.outputs.version }}_amd64.deb
-          - runner: macos-15
+          - runner: macos-26
             host: aarch64-apple-darwin
             arch: arm64
             package: NearDesk-${{ needs.version.outputs.version }}-macos-arm64.zip
@@ -84,10 +84,13 @@ jobs:
         if: runner.os == 'macOS'
         env:
           ARCH: ${{ matrix.arch }}
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
           MACOSX_DEPLOYMENT_TARGET: '14.0'
           ADHOC_SIGN: '1'
         run: |
           test "$(uname -m)" = "$ARCH"
+          xcodebuild -version
+          xcrun --show-sdk-version
           if [[ "$ARCH" == x86_64 ]]; then
             brew install nasm
             nasm -v

@@ -24,7 +24,7 @@ grep 'name = "neardesk-app"' crates/app/Cargo.toml
 
 ## 2. 在 Mac 上编译、签名和归档
 
-请使用 macOS 14 或更高版本，安装完整 Xcode，打开应用完成首次设置并在设置中选择配套命令行工具。需要 Apple Swift 5.9+、SwiftPM、Clang 和 macOS SDK 14+。建议选择系统支持的较新 Xcode。ScreenCaptureKit 等依赖会编译 Swift 桥接库，仅安装独立命令行工具可能缺少所需组件。
+应用最低支持 macOS 14。构建机请安装完整 Xcode 26.3，打开应用完成首次设置并在设置中选择配套命令行工具。请使用配套的 Swift、SwiftPM、Clang 和 macOS 26 SDK，Metal 桥接代码需要新版 SDK 的类型声明。ScreenCaptureKit 等依赖会编译 Swift 桥接库，仅安装独立命令行工具可能缺少所需组件。
 
 在原生终端进入仓库根目录，执行以下检查。Apple Silicon 应显示 arm64 和 aarch64-apple-darwin，Intel 应显示 x86_64 和 x86_64-apple-darwin。若 Rosetta 检查输出 1，换用原生终端。
 
