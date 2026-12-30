@@ -1,4 +1,16 @@
 use super::*;
+use crate::session::Quality;
+
+impl Quality {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "流畅",
+            Self::Hd => "高清",
+            Self::Ultra => "原画超清",
+        }
+    }
+}
+
 use crate::{KeyframeReason, render};
 use neardesk_transport::ConnectionPathKind;
 
@@ -34,10 +46,14 @@ impl Desktop {
             ConnectionPathKind::Relay => "Relay",
             ConnectionPathKind::Unknown => "检测中",
         };
-        let metrics = format!(
-            "{path}   RTT {rtt} ms   {:.0} FPS   {}  {}",
-            t.fps, t.codec, t.pixel_format
-        );
+        let metrics = if w < 880. {
+            format!("{path}   RTT {rtt} ms   {:.0} FPS", t.fps)
+        } else {
+            format!(
+                "{path}   RTT {rtt} ms   {:.0} FPS   {}  {}",
+                t.fps, t.codec, t.pixel_format
+            )
+        };
         let mut disconnect = false;
         Panel::top("toolbar")
             .exact_size(42.)
@@ -59,8 +75,7 @@ impl Desktop {
                     Icon::Screen,
                     p.sub,
                 ) {
-                    self.ui.displays = !self.ui.displays;
-                    self.ui.diagnostics = false;
+                    self.ui.panel.toggle(PanelKind::Displays);
                 }
                 let sync = if t.sync_epoch().is_some() {
                     "剪贴板同步中，点击关闭"
@@ -107,11 +122,37 @@ impl Desktop {
                         .request_keyframe(KeyframeReason::Manual);
                     self.ui.notify("已请求关键帧")
                 }
+                let quality = rect(ui, 310., 7., 92., 28.);
+                let a = hit(ui, quality, "quality").on_hover_text("切换画质与文字锐化");
+                let open = self.ui.panel == PanelKind::Quality;
+                fill(
+                    ui,
+                    quality,
+                    14.,
+                    if open || a.hovered() { p.tint } else { p.card },
+                );
+                centered(
+                    ui,
+                    quality.shrink2(vec2(9., 0.)).translate(vec2(-7., 0.)),
+                    self.ui.quality.label(),
+                    13.,
+                    p.accent,
+                );
+                icon(
+                    ui,
+                    if open { Icon::Collapse } else { Icon::Expand },
+                    quality.right_center() - vec2(14., 0.),
+                    14.,
+                    p.accent,
+                );
+                if a.clicked() {
+                    self.ui.panel.toggle(PanelKind::Quality);
+                }
                 let stats = rect(
                     ui,
-                    w - 135. - (w - 450.).min(360.),
+                    w - 135. - (w - 546.).min(360.),
                     7.,
-                    (w - 450.).min(360.),
+                    (w - 546.).min(360.),
                     28.,
                 );
                 let a = hit(ui, stats, "stats").on_hover_text("展开或收起性能诊断");
@@ -119,7 +160,7 @@ impl Desktop {
                     ui,
                     stats,
                     14.,
-                    if a.hovered() || self.ui.diagnostics {
+                    if a.hovered() || self.ui.panel == PanelKind::Diagnostics {
                         p.tint
                     } else {
                         p.card
@@ -133,8 +174,7 @@ impl Desktop {
                     p.text,
                 );
                 if a.clicked() {
-                    self.ui.diagnostics = !self.ui.diagnostics;
-                    self.ui.displays = false
+                    self.ui.panel.toggle(PanelKind::Diagnostics);
                 }
                 if tool(
                     ui,
@@ -173,13 +213,18 @@ impl Desktop {
             self.input_epoch = t.host_epoch;
             self.input = Default::default()
         }
-        let overlay = if self.ui.diagnostics {
+        let overlay = if self.ui.panel == PanelKind::Diagnostics {
             let panel = Rect::from_min_size(
                 ui.max_rect().right_top() + vec2(-348., 52.),
                 vec2(336., 302.),
             );
             Some(panel)
-        } else if self.ui.displays {
+        } else if self.ui.panel == PanelKind::Quality {
+            Some(Rect::from_min_size(
+                ui.max_rect().min + vec2(210., 52.),
+                vec2(296., 232.),
+            ))
+        } else if self.ui.panel == PanelKind::Displays {
             Some(Rect::from_min_size(
                 ui.max_rect().min + vec2(90., 52.),
                 vec2(256., (t.displays.len().max(1) as f32 * 36. + 24.).min(390.)),
@@ -233,7 +278,76 @@ impl Desktop {
                     let ui = &mut ui.new_child(UiBuilder::new().max_rect(r));
                     fill(ui, r, 12., p.bg);
                     outline(ui, r, 12., p.line);
-                    if self.ui.diagnostics {
+                    if self.ui.panel == PanelKind::Quality {
+                        title(ui, 17., 23., "远程画质", 16., p.text);
+                        if tool(
+                            ui,
+                            rect(ui, 255., 8., 30., 30.),
+                            "关闭画质",
+                            Icon::Clear,
+                            p.sub,
+                        ) {
+                            self.ui.panel = PanelKind::Closed;
+                        }
+                        for (i, q) in [Quality::Balanced, Quality::Hd, Quality::Ultra]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let row = rect(ui, 10., 46. + i as f32 * 44., 276., 40.);
+                            let a = hit(ui, row, q.label());
+                            let selected = self.ui.quality == q;
+                            if selected || a.hovered() {
+                                fill(ui, row, 8., p.tint);
+                            }
+                            let c = if selected { p.accent } else { p.sub };
+                            let center = row.left_center() + vec2(17., 0.);
+                            ui.painter().circle_stroke(center, 7., Stroke::new(1.5, c));
+                            if selected {
+                                ui.painter().circle_filled(center, 4., c);
+                            }
+                            let y = row.center().y - r.top();
+                            label(
+                                ui,
+                                42.,
+                                y,
+                                q.label(),
+                                14.,
+                                if selected { p.accent } else { p.text },
+                            );
+                            let (w, h, kbps) = q.limits();
+                            let size = if q == Quality::Ultra {
+                                "4K".into()
+                            } else {
+                                format!("{w}×{h}")
+                            };
+                            label(
+                                ui,
+                                122.,
+                                y,
+                                format!("{size} · {} Mbps", kbps / 1000),
+                                13.,
+                                c,
+                            );
+                            if a.clicked() && !selected {
+                                if active.set_quality(q) {
+                                    self.ui.quality = q;
+                                    self.ui.notify("已请求切换画质");
+                                } else {
+                                    self.ui.notify("画质请求发送失败");
+                                }
+                            }
+                        }
+                        fill(ui, rect(ui, 16., 183., 264., 1.), 0., p.line);
+                        label(ui, 17., 207., "文字锐化增强 (CAS)", 14., p.text);
+                        if switch(
+                            ui,
+                            rect(ui, 235., 195., 44., 24.),
+                            "quality_cas",
+                            self.ui.cas,
+                        ) {
+                            self.ui.cas = !self.ui.cas;
+                        }
+                    } else if self.ui.panel == PanelKind::Diagnostics {
                         title(ui, 17., 24., "性能诊断", 16., p.text);
                         if tool(
                             ui,
@@ -242,7 +356,7 @@ impl Desktop {
                             Icon::Clear,
                             p.sub,
                         ) {
-                            self.ui.diagnostics = false
+                            self.ui.panel = PanelKind::Closed
                         }
                         for (i, line) in [
                             format!(
@@ -305,7 +419,7 @@ impl Desktop {
                                         self.input = Default::default();
                                         active.select_display(*id)
                                     }
-                                    self.ui.displays = false;
+                                    self.ui.panel = PanelKind::Closed;
                                 }
                             }
                         });

@@ -86,8 +86,8 @@ impl Desktop {
         label(ui, 0., 378., "远程画质", 15., p.text);
         use crate::session::Quality;
         for (i, (text, preset)) in [
-            ("流畅", Quality::Balanced),
-            ("高清 · 推荐", Quality::Hd),
+            ("流畅 · 推荐", Quality::Balanced),
+            ("高清", Quality::Hd),
             ("原画超清", Quality::Ultra),
         ]
         .into_iter()

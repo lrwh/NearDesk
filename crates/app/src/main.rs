@@ -94,8 +94,9 @@ fn main() -> anyhow::Result<()> {
             relay_url: opts.relay_url,
         }))?;
         println!(
-            "pure encode p50 {:.2} ms\n{} RTT {} ms | decoded {}/{} | {} bytes | stale {} | {:.2} FPS\ncapture+encode p50/p95 {:.2}/{:.2} ms | decode p50 {:.2} ms | E2E p50/p95/max {:.2}/{:.2}/{:.2} ms",
+            "pure encode p50/p95 {:.2}/{:.2} ms\n{} RTT {} ms | decoded {}/{} | {} bytes | stale {} | {:.2} FPS\ncapture+encode p50/p95 {:.2}/{:.2} ms | decode p50 {:.2} ms | E2E p50/p95/max {:.2}/{:.2}/{:.2} ms",
             b.pure_encode_p50_ms,
+            b.pure_encode_p95_ms,
             b.path_label,
             b.quic_rtt_ms
                 .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}")),

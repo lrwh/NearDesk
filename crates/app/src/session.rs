@@ -48,6 +48,7 @@ pub struct SessionTelemetry {
     rejected_token: bool,
     #[cfg(test)]
     test_input: Arc<Mutex<Option<SafeInputInjector<neardesk_input::MockInjector>>>>,
+    receive_limit: (u32, u32),
     pub received_video: u64,
     pub pending: Option<(u64, String)>,
     pub control: bool,
@@ -74,6 +75,8 @@ pub struct SessionTelemetry {
     pub decoder_fallback: bool,
     #[cfg(test)]
     refinements: u32,
+    #[cfg(test)]
+    keyframe_restarts_pipeline: bool,
     pub displays: Vec<(u32, String)>,
     pub selected: u32,
     pub skipped: u64,
@@ -97,6 +100,7 @@ impl Default for SessionTelemetry {
             rejected_token: false,
             #[cfg(test)]
             test_input: Default::default(),
+            receive_limit: (0, 0),
             received_video: 0,
             pending: None,
             control: false,
@@ -123,6 +127,8 @@ impl Default for SessionTelemetry {
             decoder_fallback: false,
             #[cfg(test)]
             refinements: 0,
+            #[cfg(test)]
+            keyframe_restarts_pipeline: false,
             displays: vec![],
             selected: 0,
             skipped: 0,
@@ -155,8 +161,8 @@ pub struct HostOptions {
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
-    Balanced,
     #[default]
+    Balanced,
     Hd,
     Ultra,
 }
@@ -171,14 +177,18 @@ impl Quality {
     }
 
     // Match advertised caps, never the actual desktop size or orientation.
-    fn ceiling(caps: &neardesk_protocol::Capabilities, override_kbps: Option<u32>) -> u32 {
-        let preset = [Self::Balanced, Self::Hd, Self::Ultra]
+    fn from_caps(caps: &neardesk_protocol::Capabilities) -> Self {
+        [Self::Balanced, Self::Hd, Self::Ultra]
             .into_iter()
             .find(|q| {
                 let (w, h, _) = q.limits();
                 (w, h) == (caps.max_width, caps.max_height)
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn ceiling(caps: &neardesk_protocol::Capabilities, override_kbps: Option<u32>) -> u32 {
+        let preset = Self::from_caps(caps);
         override_kbps
             .unwrap_or(preset.limits().2)
             .saturating_mul(1000)
@@ -282,6 +292,28 @@ impl ActiveSession {
     pub fn set_mapping(&self, enabled: bool) {
         self.send_input(InputEvent::ReleaseAllModifiers);
         self.telemetry.lock().mapping = enabled;
+    }
+
+    pub fn set_quality(&self, quality: Quality) -> bool {
+        let (max_width, max_height, bitrate_kbps) = quality.limits();
+        let mut t = self.telemetry.lock();
+        if self.control_tx.as_ref().is_some_and(|tx| {
+            tx.send(ControlMessage::SetQuality {
+                max_width,
+                max_height,
+                bitrate_kbps,
+            })
+            .is_ok()
+        }) {
+            // Older streams can arrive after the new IDR, including on a downgrade.
+            t.receive_limit = (
+                t.receive_limit.0.max(max_width),
+                t.receive_limit.1.max(max_height),
+            );
+            true
+        } else {
+            false
+        }
     }
 
     pub fn select_display(&self, id: u32) {
@@ -577,6 +609,10 @@ async fn reject_handshake(tx: &mut neardesk_transport::ControlSender, reason: &s
     .await;
 }
 
+fn valid_quality(w: u32, h: u32, kbps: u32) -> bool {
+    (64..=3840).contains(&w) && (64..=2160).contains(&h) && (250..=50000).contains(&kbps)
+}
+
 async fn run_host_peer_loop(
     session: &mut neardesk_transport::TransportSession,
     expected_token: [u8; 16],
@@ -594,7 +630,7 @@ async fn run_host_peer_loop(
         _=shutdown_rx.changed()=>return Ok(()),
         result=tokio::time::timeout(Duration::from_secs(10), ctrl_rx.recv())=>result??,
     };
-    let ControlMessage::HandshakeReq(req) = first_msg else {
+    let ControlMessage::HandshakeReq(mut req) = first_msg else {
         anyhow::bail!("expected HandshakeReq as first control message");
     };
 
@@ -736,6 +772,8 @@ async fn run_host_peer_loop(
         })
         .await?;
     let (updates, mut reports) = mpsc::channel(4);
+    // Coalesce each kind independently so changing quality never loses a display selection.
+    let (quality_tx, mut quality_rx) = watch::channel((0, 0, 0));
     let (switch, mut requested) = watch::channel(display.id);
     let geom = geometry_for(capturer.input_bounds());
     let (geometry, geom_rx) = watch::channel((display.id, geom));
@@ -834,6 +872,10 @@ async fn run_host_peer_loop(
                     remote_switch.store(true, Ordering::Release);
                     pli_clone.store(true, Ordering::Release);
                 }
+                ControlMessage::SetQuality { max_width, max_height, bitrate_kbps }
+                    if valid_quality(max_width, max_height, bitrate_kbps) => {
+                    quality_tx.send_replace((max_width, max_height, bitrate_kbps));
+                }
                 ControlMessage::SelectDisplay(id) => {
                     switch.send_replace(id);
                 }
@@ -881,6 +923,7 @@ async fn run_host_peer_loop(
                     }
                     #[cfg(test)]
                     if let Some(mock)=test_input.lock().as_mut(){
+                        mock.set_geometry(geom);
                         let _=permissions.lock().inject(epoch,mock,&ev);
                     }
                     if let Some(inj) = injector.as_mut() {
@@ -922,6 +965,7 @@ async fn run_host_peer_loop(
     // 4. Capture -> Encode -> QUIC uni-stream loop
     let mut enc_cfg = EncoderConfig::low_latency_default(negotiated.width, negotiated.height);
     enc_cfg.target_fps = negotiated.target_fps;
+    enc_cfg.smooth = Quality::from_caps(&req.capabilities) == Quality::Balanced;
     enc_cfg.bitrate_bps = Quality::ceiling(&req.capabilities, opts.bitrate_kbps);
     enc_cfg.pixel_format = negotiated.pixel_format;
     let mut profile = (negotiated.codec, negotiated.pixel_format);
@@ -947,18 +991,37 @@ async fn run_host_peer_loop(
             break;
         }
 
-        if requested.has_changed().unwrap_or(false) {
-            let id = *requested.borrow_and_update();
-            if id != capturer.selected_display().id
+        let display_change = requested.has_changed().unwrap_or(false);
+        let quality_change = !display_change && quality_rx.has_changed().unwrap_or(false);
+        if display_change || quality_change {
+            let current = capturer.selected_display().id;
+            let id = if display_change {
+                *requested.borrow_and_update()
+            } else {
+                current
+            };
+            let mut candidate_req = req.clone();
+            let mut next_cfg = enc_cfg;
+            if quality_change {
+                let (w, h, kbps) = *quality_rx.borrow_and_update();
+                candidate_req.capabilities.max_width = w;
+                candidate_req.capabilities.max_height = h;
+                next_cfg.bitrate_bps = opts.bitrate_kbps.unwrap_or(kbps) * 1000;
+                next_cfg.smooth =
+                    Quality::from_caps(&candidate_req.capabilities) == Quality::Balanced;
+            }
+            if (id != current || quality_change)
                 && let Some(d) = capturer.displays().iter().find(|d| d.id == id).cloned()
-                && let Ok(params) =
-                    negotiate_session(&req, &host_caps, &expected_token, d.width, d.height)
+                && let Ok(params) = negotiate_session(
+                    &candidate_req,
+                    &host_caps,
+                    &expected_token,
+                    d.width,
+                    d.height,
+                )
             {
-                let next_cfg = EncoderConfig {
-                    width: params.width,
-                    height: params.height,
-                    ..enc_cfg
-                };
+                next_cfg.width = params.width;
+                next_cfg.height = params.height;
                 let factory = if software_active {
                     Registry::default()
                 } else {
@@ -967,16 +1030,29 @@ async fn run_host_peer_loop(
                 // Preflight the actual target dimensions before touching the old capture.
                 let result = tokio::task::spawn_blocking(move || {
                     let mut candidate = factory.encoder(profile, next_cfg)?;
-                    let mut test =
-                        neardesk_capture::SyntheticCapturer::new(next_cfg.width, next_cfg.height);
-                    let f = neardesk_capture::ScreenCapturer::capture_frame(&mut test)?;
-                    anyhow::ensure!(candidate.encode(&f)?.is_some(), "empty switch probe");
+                    // A scaled dimension may be below the synthetic desktop's 64 px minimum.
+                    let stride = next_cfg.width as usize * 4;
+                    let probe = neardesk_capture::CapturedFrame {
+                        width: next_cfg.width,
+                        height: next_cfg.height,
+                        stride,
+                        timestamp_us: 0,
+                        changed: true,
+                        pixel_format: PixelFormat::Bgra,
+                        data: Arc::new(vec![0; stride * next_cfg.height as usize]),
+                    };
+                    anyhow::ensure!(
+                        candidate
+                            .encode(&probe)?
+                            .is_some_and(|frame| frame.is_keyframe),
+                        "missing switch IDR"
+                    );
                     factory
                         .encoder(profile, next_cfg)
                         .map_err(anyhow::Error::from)
                 })
-                .await?;
-                let Ok(new_encoder) = result else {
+                .await;
+                let Ok(Ok(new_encoder)) = result else {
                     tracing::warn!(id, "display encoder probe failed; keeping old display");
                     continue;
                 };
@@ -992,6 +1068,11 @@ async fn run_host_peer_loop(
                     continue;
                 }
                 gate = Activity::default();
+                req = candidate_req;
+                if quality_change {
+                    abr = Abr::new(next_cfg.bitrate_bps);
+                }
+                bitrate = None;
                 negotiated = params;
                 enc_cfg = next_cfg;
                 encoder = new_encoder;
@@ -1023,10 +1104,16 @@ async fn run_host_peer_loop(
             // Static capturers return the last buffer with changed=false.
             let now = Instant::now();
             let dynamic = gate.transmit(now, frame.changed, active);
-            let refine = gate.refine(now);
-            let output = if dynamic || refine || force || downgrade {
+            let plan = gate.plan(
+                now,
+                dynamic || downgrade,
+                force,
+                encoder.keyframe_restarts_pipeline(),
+            );
+            let output = if let Some(plan) = plan {
+                let refine = plan == crate::flow::FramePlan::Refine;
                 let frame = fit_frame(frame, enc_cfg.width, enc_cfg.height)?;
-                if force || refine {
+                if plan != crate::flow::FramePlan::Encode {
                     encoder.request_keyframe();
                 }
                 let start = Instant::now();
@@ -1073,6 +1160,10 @@ async fn run_host_peer_loop(
             video_tx
                 .send_tracked(&header, &encoded.data, dynamic.then(|| gate.batch()))
                 .await?;
+            #[cfg(test)]
+            {
+                telemetry.lock().keyframe_restarts_pipeline = encoder.keyframe_restarts_pipeline();
+            }
             if refine {
                 #[cfg(test)]
                 {
@@ -1321,6 +1412,7 @@ pub fn start_client_session(
                 enabled: t.clipboard,
             });
             if let Some(neg) = &resp.negotiated {
+                t.receive_limit = (req.capabilities.max_width, req.capabilities.max_height);
                 t.width = neg.width;
                 t.height = neg.height;
                 t.pixel_format = neg.pixel_format;
@@ -1469,9 +1561,10 @@ pub fn start_client_session(
             if h.is_keyframe && (h.codec, h.pixel_format) == SOFTWARE {
                 profile = SOFTWARE;
             }
+            let (max_width, max_height) = tel_clone.lock().receive_limit;
             if ((h.codec, h.pixel_format) != profile && (h.codec, h.pixel_format) != SOFTWARE)
-                || !(16..=req.capabilities.max_width).contains(&h.width)
-                || !(16..=req.capabilities.max_height).contains(&h.height)
+                || !(16..=max_width).contains(&h.width)
+                || !(16..=max_height).contains(&h.height)
                 || !h.width.is_multiple_of(2)
                 || !h.height.is_multiple_of(2)
             {
@@ -1767,6 +1860,110 @@ mod tests {
     async fn code(host: &ActiveSession) -> String {
         until(|| host.snapshot().ticket.is_some()).await;
         host.snapshot().ticket.unwrap()
+    }
+
+    #[test]
+    fn reject_out_of_range_quality() {
+        assert!(valid_quality(64, 64, 250));
+        assert!(valid_quality(3840, 2160, 50000));
+        for (w, h, kbps) in [
+            (63, 720, 6000),
+            (3841, 720, 6000),
+            (1280, 63, 6000),
+            (1280, 2161, 6000),
+            (1280, 720, 249),
+            (1280, 720, 50001),
+        ] {
+            assert!(!valid_quality(w, h, kbps));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn live_quality_changes_decode_and_keep_full_input_bounds() -> anyhow::Result<()> {
+        use neardesk_input::{MockInjector, RecordedAction};
+        let rt = tokio::runtime::Handle::current();
+        let host = start_host_session(
+            &rt,
+            HostOptions {
+                identity: Identity::desktop()?,
+                clipboard: false,
+                relay: RelaySelection::Disabled,
+                force_synthetic: true,
+                static_pattern: true,
+                synthetic_width: 2560,
+                synthetic_height: 1600,
+                target_fps: 15,
+                bitrate_kbps: None,
+            },
+            Arc::new(|| {}),
+        );
+        let slot = LatestFrameSlot::new();
+        let client = start_client_session(
+            &rt,
+            ClientOptions {
+                ticket: code(&host).await,
+                clipboard: false,
+                relay: RelaySelection::Disabled,
+                mapping: None,
+                lifecycle: Default::default(),
+                quality: Quality::Balanced,
+            },
+            slot.clone(),
+            Arc::new(|| {}),
+        );
+        until(|| host.snapshot().pending.is_some()).await;
+        let (id, node) = host.snapshot().pending.unwrap();
+        assert_eq!(node, client.snapshot().local_id);
+        host.answer(id, Some(true));
+        until(|| client.snapshot().control).await;
+        let mock = host.snapshot().test_input;
+        *mock.lock() = Some(SafeInputInjector::new(
+            MockInjector::default(),
+            DisplayGeometry::new(0, 0, 1, 1),
+            false,
+        ));
+        for (i, q) in [Quality::Balanced, Quality::Hd, Quality::Balanced]
+            .into_iter()
+            .enumerate()
+        {
+            if i > 0 {
+                assert!(client.set_quality(q));
+            }
+            let (w, h, _) = q.limits();
+            until(|| {
+                slot.take_latest()
+                    .is_some_and(|(_, f)| (f.width, f.height) == (w, h))
+            })
+            .await;
+            assert_eq!(client.snapshot().state, ConnectionState::Connected);
+            assert_eq!(host.snapshot().state, ConnectionState::Connected);
+            assert_eq!(host.snapshot().selected, 0);
+            client.send_input(InputEvent::MouseMove {
+                x: 1.,
+                y: 1.,
+                display_id: 0,
+            });
+            until(|| mock.lock().as_ref().unwrap().backend().actions().len() > i).await;
+            assert_eq!(
+                mock.lock().as_ref().unwrap().backend().actions()[i],
+                RecordedAction::MouseMove(2559, 1599)
+            );
+        }
+        client
+            .control_tx
+            .as_ref()
+            .unwrap()
+            .send(ControlMessage::SetQuality {
+                max_width: 2560,
+                max_height: 1600,
+                bitrate_kbps: u32::MAX,
+            })?;
+        let generation = slot.generation();
+        client.request_keyframe(KeyframeReason::Manual);
+        until(|| slot.generation() > generation).await;
+        assert_eq!(host.snapshot().width, 1920);
+        client.disconnect();
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -2080,8 +2277,15 @@ mod tests {
                 "idle QUIC (6–9 s) {bits_per_sec} bit/s, {} frames since 2 s",
                 slot.generation() - frames
             );
-            eprintln!("idle IDRs before wakeup: {}", host.snapshot().refinements);
-            assert_eq!(host.snapshot().refinements, 1);
+            let idle = host.snapshot();
+            eprintln!(
+                "restart on PLI: {}, idle IDRs before wakeup: {}",
+                idle.keyframe_restarts_pipeline, idle.refinements
+            );
+            assert_eq!(
+                idle.refinements,
+                u32::from(!idle.keyframe_restarts_pipeline)
+            );
             assert!(bits_per_sec < 100_000);
             assert_eq!(slot.generation(), frames);
             // Bypass the client's UI guard. Even a current epoch must not
@@ -2264,10 +2468,10 @@ fn quality_limits_video_independently_of_logical_input() {
         (n.width, n.height)
     };
     let video = negotiate(Quality::default(), 3840, 2400);
-    assert_eq!(video, (2560, 1600));
+    assert_eq!(video, (1920, 1200));
     for (q, rate) in [
         (Quality::Balanced, 6000),
-        (Quality::default(), 10000),
+        (Quality::Hd, 10000),
         (Quality::Ultra, 16000),
     ] {
         let caps = q.limit(Capabilities::software());

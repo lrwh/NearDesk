@@ -18,6 +18,20 @@ enum Page {
     History,
     Settings,
 }
+#[derive(Clone, Copy, PartialEq, Default)]
+enum PanelKind {
+    #[default]
+    Closed,
+    Diagnostics,
+    Displays,
+    Quality,
+}
+impl PanelKind {
+    fn toggle(&mut self, panel: Self) {
+        *self = if *self == panel { Self::Closed } else { panel };
+    }
+}
+
 pub struct State {
     page: Page,
     dark: bool,
@@ -34,8 +48,7 @@ pub struct State {
     reveal: bool,
     copied: Option<Instant>,
     message: Option<(&'static str, Instant)>,
-    diagnostics: bool,
-    displays: bool,
+    panel: PanelKind,
 }
 impl Default for State {
     fn default() -> Self {
@@ -65,8 +78,7 @@ impl Default for State {
             reveal: false,
             copied: None,
             message: None,
-            diagnostics: false,
-            displays: false,
+            panel: PanelKind::Closed,
         }
     }
 }
@@ -77,8 +89,7 @@ impl State {
         self.reveal = false;
         self.copied = None;
         self.message = None;
-        self.diagnostics = false;
-        self.displays = false;
+        self.panel = PanelKind::Closed;
     }
     pub(super) fn notify(&mut self, text: &'static str) {
         self.message = Some((text, Instant::now()))
@@ -527,12 +538,12 @@ fn consent(
 fn session_ui_resets_secrets_and_diagnostics() {
     let mut state = State {
         reveal: true,
-        diagnostics: true,
+        panel: PanelKind::Diagnostics,
         copied: Some(Instant::now()),
         ..Default::default()
     };
     state.begin(Mode::Client);
-    assert!(!state.reveal && !state.diagnostics && state.copied.is_none());
+    assert!(!state.reveal && state.panel == PanelKind::Closed && state.copied.is_none());
     let preview = mask("ra3:012345secretabcdef");
     assert!(!preview.contains("abcdef"));
     assert_ne!(preview, mask("ra3:012345secretghijkl"));
