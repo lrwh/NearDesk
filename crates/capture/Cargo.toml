@@ -19,6 +19,7 @@ tracing.workspace = true
 x11rb = { workspace = true, features = ["randr", "shm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
 screencapturekit = {version="12.0.2",features=["macos_14_0"]}
 
 [target.'cfg(target_os = "windows")'.dependencies]

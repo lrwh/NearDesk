@@ -6,6 +6,8 @@
 
 use neardesk_protocol::PixelFormat;
 
+#[cfg(any(test, target_os = "macos"))]
+mod latest;
 pub mod synthetic;
 
 #[cfg(target_os = "linux")]
@@ -77,6 +79,24 @@ pub trait ScreenCapturer: Send {
     fn displays(&self) -> &[DisplayInfo];
     fn selected_display(&self) -> &DisplayInfo;
     fn select_display(&mut self, display_id: u32) -> Result<(), CaptureError>;
+    /// Select and configure atomically so a failed switch keeps the old stream.
+    fn configure(
+        &mut self,
+        id: u32,
+        _width: u32,
+        _height: u32,
+        _fps: u16,
+    ) -> Result<(), CaptureError> {
+        if id != self.selected_display().id {
+            self.select_display(id)?;
+        }
+        Ok(())
+    }
+    /// Desktop coordinates may use logical points independently of video pixels.
+    fn input_bounds(&self) -> (i32, i32, u32, u32) {
+        let d = self.selected_display();
+        (d.x, d.y, d.width, d.height)
+    }
     fn capture_frame(&mut self) -> Result<CapturedFrame, CaptureError>;
 }
 
@@ -189,6 +209,7 @@ pub fn create_capturer(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Hash every channel, including small cursor or single-glyph changes.
 #[must_use]
 pub(crate) fn quick_frame_hash(data: &[u8]) -> u64 {

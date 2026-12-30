@@ -28,6 +28,10 @@
 
 默认使用公共中继，`--no-relay` 只尝试直连。源码根目录执行 `./deploy/iroh-relay/start-local-relay.sh dev`，检查 `curl -f http://127.0.0.1:3340/healthz`。本机两端填 `http://127.0.0.1:3340`，跨机器改为双方可达的局域网地址，检查防火墙、端口和路由。开发 HTTP 仅用于可信测试网络，公网部署请配置 HTTPS 和有效证书。用 `neardesk --headless-loopback-bench --relay-url http://127.0.0.1:3340 --frames 60` 验证中继。桌面 HUD 显示 P2P 或 Relay、RTT、码率和丢帧。连接失败先检查版本、连接码是否完整和被控端是否仍在等待。
 
+主控端在「高级设置」选择下次连接的画质。默认「流畅清晰」最高 1920×1200，「原画超清」最高 3840×2160。画面等比缩放，小屏不放大。竖屏同样受协商高度限制。切换显示器后，指针仍覆盖完整桌面。
+
+控制 macOS 或 Windows 时，远程画面自带指针，默认隐藏视频区域内的本地光标。仅查看、移到工具栏或打开菜单后在菜单上操作时，本地光标可见。如果需要本地指针反馈，连接前关闭「控制时隐藏本地光标」。连接 Linux 时保留本地光标。
+
 被控端可从 `neardesk --mode host --fps 30 --bitrate-kbps 4000` 起步，网络充裕时尝试 60 fps。画面静止时会停发。主控可点显示器切屏，画面损坏时点 Request Keyframe。硬编构建需要 PATH 中可用的 ffmpeg、ffprobe，优先协商 HEVC 或 H.264 的 4:4:4，随后尝试 NV12，失败回退 OpenH264。hwcodec 的 PLI 和调码重启 FFmpeg 在 M2 测试环境约需 155–185 ms，避免连续请求。用 `NEARDESK_HW=off` 对比软编，Windows PowerShell 中用 `$env:NEARDESK_HW='off'`。Ubuntu 可装 vainfo、FFmpeg 和匹配 VAAPI 驱动，检查 render 节点权限，必要时用 `NEARDESK_DRI=/dev/dri/renderD129` 指定设备。macOS 查 VideoToolbox，Windows 查 NVENC/CUDA，可运行 `ffmpeg -encoders` 和 `ffmpeg -hwaccels`。
 
 三端联调时轮换被控端，先做本机合成画面，再做局域网直连和中继。分别检查 macOS Retina 坐标、Windows 副屏负偏移和 Ubuntu Portal 撤权。每轮先拒绝一次，再仅查看，确认无输入后开放控制，双向复制测试文本，按住 Ctrl 降权并核对没有粘键。

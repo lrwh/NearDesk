@@ -54,6 +54,7 @@ pub struct SessionTelemetry {
     pub clipboard: bool,
     pub peer_clipboard: bool,
     pub mapping: bool,
+    pub embedded_cursor: bool,
     pub host_epoch: u64,
     client_epoch: u64,
     decision: Option<Option<bool>>,
@@ -98,6 +99,7 @@ impl Default for SessionTelemetry {
             clipboard: true,
             peer_clipboard: false,
             mapping: false,
+            embedded_cursor: false,
             host_epoch: 0,
             client_epoch: 1,
             decision: None,
@@ -143,9 +145,29 @@ pub struct HostOptions {
     pub bitrate_kbps: u32,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    #[default]
+    Balanced,
+    Ultra,
+}
+
+impl Quality {
+    fn limit(self, mut caps: neardesk_protocol::Capabilities) -> neardesk_protocol::Capabilities {
+        let (w, h) = match self {
+            Self::Balanced => (1920, 1200),
+            Self::Ultra => (3840, 2160),
+        };
+        caps.max_width = caps.max_width.min(w);
+        caps.max_height = caps.max_height.min(h);
+        caps
+    }
+}
+
 /// Configuration for launching a Client (controller) session.
 #[derive(Clone)]
 pub struct ClientOptions {
+    pub quality: Quality,
     pub lifecycle: Arc<tokio::sync::Mutex<()>>,
     pub clipboard: bool,
     pub mapping: Option<bool>,
@@ -586,6 +608,7 @@ async fn run_host_peer_loop(
         t.host_epoch = rand::random();
     }
     let options = opts.clone();
+    let peer = req.capabilities.clone();
     let (mut capturer, registry) = tokio::task::spawn_blocking(move || {
         let cap: Box<dyn neardesk_capture::ScreenCapturer> =
             if options.static_pattern && options.force_synthetic {
@@ -604,7 +627,10 @@ async fn run_host_peer_loop(
                 )?
             };
         let d = cap.selected_display();
-        let registry = Registry::probe(d.width.min(3840) & !1, d.height.min(2160) & !1);
+        let registry = Registry::probe(
+            d.width.min(peer.max_width.clamp(16, 3840)) & !1,
+            d.height.min(peer.max_height.clamp(16, 2160)) & !1,
+        );
         Ok::<_, anyhow::Error>((cap, registry))
     })
     .await??;
@@ -624,6 +650,11 @@ async fn run_host_peer_loop(
         display.height,
     ) {
         Ok(neg) => {
+            capturer = tokio::task::spawn_blocking(move || {
+                capturer.configure(display.id, neg.width, neg.height, neg.target_fps)?;
+                Ok::<_, anyhow::Error>(capturer)
+            })
+            .await??;
             ctrl_tx
                 .send(&ControlMessage::HandshakeResp(HandshakeResponse {
                     protocol_version: PROTOCOL_VERSION,
@@ -678,11 +709,11 @@ async fn run_host_peer_loop(
         .await?;
     let (updates, mut reports) = mpsc::channel(4);
     let (switch, mut requested) = watch::channel(display.id);
-    let (geometry, geom_rx) = watch::channel((display.id, geometry_for(&display)));
+    let geom = geometry_for(capturer.input_bounds());
+    let (geometry, geom_rx) = watch::channel((display.id, geom));
     let activity = Arc::new(AtomicBool::new(false));
     let input_seen = activity.clone();
     // Synthetic sources never inject or retain remote input.
-    let geom = geometry_for(&display);
     let swap_cmd_ctrl = false; // mapped by the client before transmission
     let portal = capturer.portal_input();
     let native = !opts.force_synthetic && portal.is_none();
@@ -711,6 +742,7 @@ async fn run_host_peer_loop(
     #[cfg(test)]
     let test_input = permissions.lock().test_input.clone();
     ctrl_task.spawn(async move {
+        let mut pointer_display = None;
         let mut portal_keys = neardesk_input::ModifierTracker::new(swap_cmd_ctrl);
         let mut reader = tokio::task::JoinSet::new();
         let (incoming, mut messages) = mpsc::channel(16);
@@ -788,7 +820,7 @@ async fn run_host_peer_loop(
                     if !permissions.lock().authorized(epoch) { continue; }
                     input_seen.store(true, Ordering::Release);
                     let (id, geom) = *geom_rx.borrow();
-                    if matches!(ev, InputEvent::MouseMove{display_id,..} if display_id!=id) {
+                    if !pointer_on_display(&mut pointer_display, id, &ev) {
                         continue;
                     }
                     if let Some(p) = &portal {
@@ -920,11 +952,14 @@ async fn run_host_peer_loop(
                     tracing::warn!(id, "display encoder probe failed; keeping old display");
                     continue;
                 };
-                if capturer.select_display(id).is_ok() {
+                if capturer
+                    .configure(id, params.width, params.height, params.target_fps)
+                    .is_ok()
+                {
                     negotiated = params;
                     enc_cfg = next_cfg;
                     encoder = new_encoder;
-                    geometry.send_replace((id, geometry_for(&d)));
+                    geometry.send_replace((id, geometry_for(capturer.input_bounds())));
                     pli_flag.store(true, Ordering::Release);
                     {
                         let mut t = telemetry.lock();
@@ -1158,7 +1193,7 @@ pub fn start_client_session(
             protocol_version: PROTOCOL_VERSION,
             session_token: ticket.session_token,
             client_name: "neardesk-client".to_string(),
-            capabilities: registry.capabilities(),
+            capabilities: opts.quality.limit(registry.capabilities()),
         };
         if let Err(e) = ctrl_send
             .send(&ControlMessage::HandshakeReq(req.clone()))
@@ -1224,6 +1259,12 @@ pub fn start_client_session(
         {
             let mut t = tel_clone.lock();
             t.state = ConnectionState::Connected;
+            // X11 GetImage omits the hardware cursor. The protocol has no
+            // cursor flag, so keep the local pointer on Linux/unknown hosts.
+            t.embedded_cursor = matches!(
+                params.host_os,
+                neardesk_protocol::HostOs::MacOs | neardesk_protocol::HostOs::Windows
+            );
             t.mapping = opts.mapping.unwrap_or(
                 (params.host_os == neardesk_protocol::HostOs::MacOs) != cfg!(target_os = "macos"),
             );
@@ -1381,8 +1422,8 @@ pub fn start_client_session(
                 profile = SOFTWARE;
             }
             if ((h.codec, h.pixel_format) != profile && (h.codec, h.pixel_format) != SOFTWARE)
-                || !(16..=3840).contains(&h.width)
-                || !(16..=2160).contains(&h.height)
+                || !(16..=req.capabilities.max_width).contains(&h.width)
+                || !(16..=req.capabilities.max_height).contains(&h.height)
                 || !h.width.is_multiple_of(2)
                 || !h.height.is_multiple_of(2)
             {
@@ -1540,18 +1581,24 @@ fn decode_loop(
         }
     }
 }
-fn geometry_for(d: &neardesk_capture::DisplayInfo) -> DisplayGeometry {
-    let scale = if cfg!(target_os = "macos") {
-        d.scale_factor.max(1.)
-    } else {
-        1.
-    };
-    DisplayGeometry::new(
-        d.x,
-        d.y,
-        (d.width as f32 / scale).round() as u32,
-        (d.height as f32 / scale).round() as u32,
-    )
+// Only moves carry a display ID. A delayed old-screen move must not leave
+// its following click targeting the new display or Quartz's fallback point.
+fn pointer_on_display(last: &mut Option<u32>, selected: u32, event: &InputEvent) -> bool {
+    match event {
+        InputEvent::MouseMove { display_id, .. } => {
+            *last = Some(*display_id);
+            *display_id == selected
+        }
+        InputEvent::MouseButton { pressed: true, .. } | InputEvent::MouseWheel { .. } => {
+            last.is_none_or(|id| id == selected)
+        }
+        // Always let releases through to avoid leaving a drag held.
+        _ => true,
+    }
+}
+
+fn geometry_for((x, y, width, height): (i32, i32, u32, u32)) -> DisplayGeometry {
+    DisplayGeometry::new(x, y, width, height)
 }
 
 // Native capture sources deliver BGRA. Respect the negotiated display size
@@ -1618,6 +1665,7 @@ mod tests {
         start_client_session(
             &tokio::runtime::Handle::current(),
             ClientOptions {
+                quality: Default::default(),
                 lifecycle: Default::default(),
                 ticket,
                 clipboard: false,
@@ -1873,9 +1921,9 @@ mod tests {
         let mut remote = crate::input_map::RemoteInput::default();
         let mut input = eframe::egui::InputState::default();
         input.focused = true;
-        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, None);
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[]);
         input.focused = false;
-        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, None);
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[]);
         let mut last = None;
         while let Ok(msg) = rx.try_recv() {
             last = Some(msg);
@@ -1940,6 +1988,7 @@ mod tests {
             let client = start_client_session(
                 &rt,
                 ClientOptions {
+                    quality: Default::default(),
                     lifecycle: Default::default(),
                     clipboard: true,
                     mapping: None,
@@ -2040,6 +2089,7 @@ mod tests {
             let client = start_client_session(
                 &rt,
                 ClientOptions {
+                    quality: Default::default(),
                     lifecycle: Default::default(),
                     clipboard: true,
                     mapping: None,
@@ -2140,4 +2190,66 @@ mod tests {
         .await??;
         Ok(())
     }
+}
+
+#[test]
+fn quality_limits_video_independently_of_logical_input() {
+    use neardesk_protocol::Capabilities;
+    let negotiate = |preset: Quality, w, h| {
+        let request = HandshakeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            session_token: [0; 16],
+            client_name: String::new(),
+            capabilities: preset.limit(Capabilities::software()),
+        };
+        let n = negotiate_session(&request, &Capabilities::software(), &[0; 16], w, h).unwrap();
+        (n.width, n.height)
+    };
+    let video = negotiate(Quality::default(), 3840, 2400);
+    assert_eq!(video, (1920, 1200));
+    println!(
+        "packed BGRA bytes {} -> {}",
+        3840 * 2400 * 4,
+        video.0 * video.1 * 4
+    );
+    assert_eq!(negotiate(Quality::Ultra, 5120, 2880), (3840, 2160));
+    assert_eq!(negotiate(Quality::Balanced, 1200, 1920), (750, 1200));
+    assert_eq!(negotiate(Quality::Balanced, 801, 601), (800, 600));
+    let mut smaller = Capabilities::software();
+    smaller.max_width = 1024;
+    assert_eq!(Quality::Ultra.limit(smaller).max_width, 1024);
+
+    // 2560x1600 points at 1.5x backing scale, encoded at 1920x1200.
+    let geom = geometry_for((-2560, -400, 2560, 1600));
+    for (x, y, point) in [
+        (0., 0., (-2560, -400)),
+        (1., 0., (-1, -400)),
+        (0., 1., (-2560, 1199)),
+        (1., 1., (-1, 1199)),
+        (0.5, 0.5, (-1280, 400)),
+        (1.2, -0.1, (-1, -400)),
+    ] {
+        assert_eq!(neardesk_input::map_normalized_to_pixel(geom, x, y), point);
+    }
+}
+
+#[test]
+fn stale_move_cannot_click_after_display_switch() {
+    let mut last = None;
+    let motion = |display_id| InputEvent::MouseMove {
+        x: 0.5,
+        y: 0.5,
+        display_id,
+    };
+    let click = |pressed| InputEvent::MouseButton {
+        button: neardesk_protocol::MouseButton::Left,
+        pressed,
+    };
+    assert!(pointer_on_display(&mut last, 1, &motion(1)));
+    assert!(!pointer_on_display(&mut last, 2, &click(true)));
+    assert!(!pointer_on_display(&mut last, 2, &motion(1)));
+    assert!(!pointer_on_display(&mut last, 2, &click(true)));
+    assert!(pointer_on_display(&mut last, 2, &click(false)));
+    assert!(pointer_on_display(&mut last, 2, &motion(2)));
+    assert!(pointer_on_display(&mut last, 2, &click(true)));
 }

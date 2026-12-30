@@ -79,6 +79,7 @@ pub struct NativeInjector {
     keys: Vec<PhysicalKey>,
     buttons: Vec<MouseButton>,
     caps: bool,
+    last_point: Option<CGPoint>,
     click: Option<(MouseButton, Instant, CGPoint, i64)>,
 }
 
@@ -108,6 +109,7 @@ impl NativeInjector {
             buttons: vec![],
             caps: flags.contains(Flags::CGEventFlagAlphaShift),
             click: None,
+            last_point: None,
         })
     }
     fn flags(&self) -> Flags {
@@ -188,14 +190,26 @@ impl InputInjector for NativeInjector {
             Some(b) => (Kind::OtherMouseDragged, *b),
         };
         let (id, index) = button_id(button);
-        let event = CGEvent::new_mouse_event(source()?, kind, CGPoint::new(x.into(), y.into()), id)
-            .map_err(failed)?;
+        let point = CGPoint::new(x.into(), y.into());
+        let event = CGEvent::new_mouse_event(source()?, kind, point, id).map_err(failed)?;
         event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, index);
+        self.last_point = Some(point);
         self.post(event);
         Ok(())
     }
+    fn reset_pointer(&mut self) {
+        for button in std::mem::take(&mut self.buttons) {
+            let _ = self.mouse_button(button, false);
+        }
+        self.click = None;
+        self.last_point = None;
+    }
     fn mouse_button(&mut self, button: MouseButton, down: bool) -> Result<(), InputError> {
-        let point = CGEvent::new(source()?).map_err(failed)?.location();
+        let point = crate::button_point(self.last_point, || {
+            CGEvent::new(source()?)
+                .map(|event| event.location())
+                .map_err(failed)
+        })?;
         let kind = match (button, down) {
             (MouseButton::Left, true) => Kind::LeftMouseDown,
             (MouseButton::Left, false) => Kind::LeftMouseUp,
@@ -241,9 +255,7 @@ impl InputInjector for NativeInjector {
 }
 impl Drop for NativeInjector {
     fn drop(&mut self) {
-        for button in std::mem::take(&mut self.buttons) {
-            let _ = self.mouse_button(button, false);
-        }
+        self.reset_pointer();
         for key in self.keys.clone().into_iter().rev() {
             let _ = self.key(key, false);
         }

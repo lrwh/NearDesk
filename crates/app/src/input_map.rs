@@ -119,9 +119,14 @@ pub fn fit_video_rect(available: egui::Rect, video_w: u32, video_h: u32) -> egui
 use crate::session::ActiveSession;
 use neardesk_protocol::InputEvent;
 
+pub fn in_video(rect: egui::Rect, overlays: &[egui::Rect], pos: egui::Pos2) -> bool {
+    rect.is_positive() && rect.contains(pos) && !overlays.iter().any(|r| r.contains(pos))
+}
+
 #[derive(Default)]
 pub struct RemoteInput {
     focused: bool,
+    pointer: Option<egui::Pos2>,
     modifiers: egui::Modifiers,
     buttons: std::collections::HashSet<MouseButton>,
     wheel: egui::Vec2,
@@ -133,16 +138,30 @@ impl RemoteInput {
         i: &egui::InputState,
         rect: egui::Rect,
         session: &ActiveSession,
-        overlay: Option<egui::Rect>,
+        overlays: &[egui::Rect],
+    ) {
+        self.forward_events(i, rect, overlays, session.display_id(), |event| {
+            session.send_input(event)
+        });
+    }
+
+    fn forward_events(
+        &mut self,
+        i: &egui::InputState,
+        rect: egui::Rect,
+        overlays: &[egui::Rect],
+        display_id: u32,
+        mut send: impl FnMut(InputEvent),
     ) {
         use egui::Event;
-        let send = |event| session.send_input(event);
-        let in_video = |pos| rect.contains(pos) && !overlay.is_some_and(|r| r.contains(pos));
+        let inside = |pos| in_video(rect, overlays, pos);
         if !i.focused {
             if !self.focused {
                 return;
             }
             self.focused = false;
+            self.pointer = None;
+            self.wheel = egui::Vec2::ZERO;
             for button in self.buttons.drain() {
                 send(InputEvent::MouseButton {
                     button,
@@ -170,36 +189,56 @@ impl RemoteInput {
             }
         }
         self.modifiers = m;
-        let move_to = |pos: egui::Pos2| {
+        let motion = |pos: egui::Pos2| {
             let p = (pos - rect.min) / rect.size();
-            send(InputEvent::MouseMove {
+            InputEvent::MouseMove {
                 x: p.x.clamp(0., 1.),
                 y: p.y.clamp(0., 1.),
-                display_id: session.display_id(),
-            });
+                display_id,
+            }
         };
+        let mut pending = None;
+        // hover_pos is the end-of-frame position. Wheels before the first
+        // move still belong to the preceding frame's pointer.
+        let mut pointer = self.pointer.or_else(|| i.pointer.hover_pos());
         for event in &i.events {
             match *event {
-                Event::PointerMoved(pos) if in_video(pos) || !self.buttons.is_empty() => {
-                    move_to(pos)
+                Event::PointerMoved(pos) => {
+                    pointer = Some(pos);
+                    if inside(pos) {
+                        pending = Some(pos);
+                    }
+                    continue;
                 }
+                // Raw device deltas may be interleaved with absolute moves.
+                Event::MouseMoved(_) => continue,
+                Event::PointerGone => pointer = None,
+                _ => (),
+            }
+            let last = pending.take();
+            if let Some(pos) = last {
+                send(motion(pos));
+            }
+            match *event {
                 Event::PointerButton {
                     pos,
                     button,
                     pressed,
                     ..
                 } => {
+                    pointer = Some(pos);
                     let button = map_egui_pointer_button(button);
-                    if (pressed && in_video(pos) && self.buttons.insert(button))
+                    if (pressed && inside(pos) && self.buttons.insert(button))
                         || (!pressed && self.buttons.remove(&button))
                     {
-                        move_to(pos);
+                        // A release over local UI ends the drag at its last remote point.
+                        if inside(pos) && last != Some(pos) {
+                            send(motion(pos));
+                        }
                         send(InputEvent::MouseButton { button, pressed });
                     }
                 }
-                Event::MouseWheel { unit, delta, .. }
-                    if i.pointer.hover_pos().is_some_and(&in_video) =>
-                {
+                Event::MouseWheel { unit, delta, .. } if pointer.is_some_and(inside) => {
                     self.wheel += delta
                         * match unit {
                             egui::MouseWheelUnit::Point => 1. / 40.,
@@ -240,6 +279,10 @@ impl RemoteInput {
                 }
                 _ => {}
             }
+        }
+        self.pointer = pointer;
+        if let Some(pos) = pending {
+            send(motion(pos));
         }
     }
 }
@@ -299,4 +342,89 @@ fn super_down() -> Option<bool> {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn super_down() -> Option<bool> {
     None
+}
+
+#[test]
+fn coalesce_motion_preserve_drag_scroll_and_focus_release() {
+    use InputEvent::*;
+    use egui::{Event, pos2, vec2};
+    let video = egui::Rect::from_min_size(pos2(0., 0.), vec2(100., 100.));
+    let overlay = egui::Rect::from_min_size(pos2(80., 0.), vec2(20., 20.));
+    let mut input = egui::InputState::default();
+    input.focused = true;
+    let mut remote = RemoteInput::default();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let wheel = Event::MouseWheel {
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0., 1.),
+        modifiers: Default::default(),
+    };
+    let mut events = Vec::new();
+    let motion = |x, y| MouseMove {
+        x,
+        y,
+        display_id: 42,
+    };
+    let click = |pressed| MouseButton {
+        button: neardesk_protocol::MouseButton::Left,
+        pressed,
+    };
+    for x in 1..=1000 {
+        input
+            .events
+            .push(Event::PointerMoved(pos2(x as f32 / 10., 50.)));
+        input.events.push(Event::MouseMoved(vec2(1., 0.)));
+    }
+    remote.forward_events(&input, video, &[overlay], 42, |e| events.push(e));
+    assert_eq!(events, [motion(1., 0.5)]);
+    println!("PointerMoved 1000 -> {} MouseMove", events.len());
+    events.clear();
+    let blocked = pos2(90., 10.);
+    input.events = vec![
+        Event::PointerMoved(pos2(10., 20.)),
+        button(pos2(20., 30.), true),
+        Event::PointerMoved(pos2(30., 40.)),
+        Event::PointerMoved(pos2(40., 50.)),
+        wheel.clone(),
+        button(pos2(60., 70.), false),
+        Event::PointerMoved(blocked),
+        wheel,
+        button(blocked, true),
+        button(blocked, false),
+        button(pos2(0., 0.), true),
+        Event::PointerMoved(blocked),
+        button(blocked, false),
+        button(pos2(100., 100.), true),
+    ];
+    remote.forward_events(&input, video, &[overlay], 42, |e| events.push(e));
+    input.focused = false;
+    remote.forward_events(&input, video, &[overlay], 42, |e| events.push(e));
+    assert_eq!(
+        events,
+        [
+            motion(0.1, 0.2),
+            motion(0.2, 0.3),
+            click(true),
+            motion(0.4, 0.5),
+            MouseWheel {
+                delta_x: 0.,
+                delta_y: 1.
+            },
+            motion(0.6, 0.7),
+            click(false),
+            motion(0., 0.),
+            click(true),
+            click(false),
+            motion(1., 1.),
+            click(true),
+            click(false),
+            ReleaseAllModifiers
+        ]
+    );
 }
