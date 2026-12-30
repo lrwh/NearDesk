@@ -2,9 +2,11 @@
 
 代打包 Mac 版请完成第 1 至 3 节。优先使用 Apple Silicon Mac 生成 arm64 包。Intel Mac 生成 x86_64 包，两者各自只含一个架构。本文提供操作步骤，macOS 构建和真机运行结果需由代打包人确认。
 
+x86_64 构建前请安装 NASM 并用 `nasm -v` 确认 PATH 生效，避免 OpenH264 静默回退到无汇编优化的实现。GitHub Actions 在打包后检查 x86_64 的 SSE2 或 Apple Silicon 的 NEON 符号。
+
 ## 1. 取得并核对源码
 
-请先确认有 [NearDesk 私有仓库](https://github.com/lrwh/NearDesk)的读取权限。Mac 同事请在终端先输入 `bash`，在新目录执行以下命令，再按第 2 节检查 Xcode 并打包。Windows 可用 Git Bash 获取源码。不要把凭据写入 URL。
+源码位于 [NearDesk 仓库](https://github.com/lrwh/NearDesk)。Mac 同事请在终端先输入 `bash`，在新目录执行以下命令，再按第 2 节检查 Xcode 并打包。Windows 可用 Git Bash 获取源码。不要把凭据写入 URL。
 
 ```bash
 git clone --branch main --single-branch https://github.com/lrwh/NearDesk.git NearDesk

@@ -131,11 +131,17 @@ jobs:
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
             symbol=WelsI16x16LumaPredH_AArch64_neon
           fi
+          # Cargo's build-script output layout varies across toolchain versions.
+          archive=libopenh264_common.a
+          nm_tool=nm
           if [[ "$RUNNER_OS" == Windows ]]; then
-            "/c/Program Files/LLVM/bin/llvm-nm.exe" target/release/build/openh264-sys2-*/out/openh264_common.lib > symbols.txt
-          else
-            nm target/release/build/openh264-sys2-*/out/libopenh264_common.a > symbols.txt
+            archive=openh264_common.lib
+            nm_tool="/c/Program Files/LLVM/bin/llvm-nm.exe"
           fi
+          library=$(find target -type f -name "$archive")
+          echo "Checking $library"
+          test -s "$library"
+          "$nm_tool" "$library" > symbols.txt
           grep -E " T _?${symbol}[[:space:]]*$" symbols.txt
       - uses: actions/upload-artifact@v4
         with:
