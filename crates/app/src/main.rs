@@ -265,6 +265,7 @@ impl Desktop {
             Mode::Client => session::start_client_session(
                 &self.handle,
                 ClientOptions {
+                    quality: self.ui.quality,
                     lifecycle: self
                         .identity
                         .as_ref()

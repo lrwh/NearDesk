@@ -22,6 +22,8 @@ pub struct State {
     page: Page,
     dark: bool,
     advanced: bool,
+    pub(super) quality: crate::session::Quality,
+    hide_cursor: bool,
     host: bool,
     recorded: bool,
     pub clipboard: bool,
@@ -50,6 +52,8 @@ impl Default for State {
             page: Page::Home,
             dark: false,
             advanced: false,
+            quality: Default::default(),
+            hide_cursor: true,
             host: false,
             recorded: false,
             clipboard: true,
@@ -214,7 +218,7 @@ impl eframe::App for Desktop {
                         Page::Home => self.home(ui, &t, &p),
                         Page::Settings => {
                             ScrollArea::vertical().show(ui, |ui| {
-                                ui.set_min_height(if self.ui.advanced { 464. } else { 390. });
+                                ui.set_min_height(if self.ui.advanced { 538. } else { 460. });
                                 self.settings(ui, &p);
                             });
                         }
@@ -274,10 +278,15 @@ impl eframe::App for Desktop {
                         }
                     });
             }
+            self.notice(ui);
         }
+    }
+}
+impl Desktop {
+    fn notice(&mut self, ui: &Ui) -> Option<Rect> {
         if let Some((text, start)) = self.ui.message {
             if start.elapsed() < Duration::from_secs(3) {
-                Area::new("notice".into())
+                let notice = Area::new("notice".into())
                     .order(Order::Tooltip)
                     .anchor(Align2::CENTER_BOTTOM, [0., -12.])
                     .show(ui.ctx(), |ui| {
@@ -289,14 +298,15 @@ impl eframe::App for Desktop {
                                 ui.add(Label::new(RichText::new(text).color(WHITE)).extend())
                             });
                     });
-                ui.ctx().request_repaint_after(Duration::from_millis(150))
+                ui.ctx().request_repaint_after(Duration::from_millis(150));
+                return Some(notice.response.rect);
             } else {
                 self.ui.message = None
             }
         }
+        None
     }
-}
-impl Desktop {
+
     fn refresh_code(&mut self, ui: &Ui) {
         let listening = self.ui.host && self.session.is_some();
         if listening {

@@ -2,6 +2,20 @@ use super::*;
 use crate::{KeyframeReason, render};
 use neardesk_transport::ConnectionPathKind;
 
+fn hide_cursor(
+    enabled: bool,
+    control: bool,
+    embedded: bool,
+    video: Rect,
+    overlays: &[Rect],
+    pointer: Option<Pos2>,
+) -> bool {
+    enabled
+        && control
+        && embedded
+        && pointer.is_some_and(|pos| crate::input_map::in_video(video, overlays, pos))
+}
+
 impl Desktop {
     pub(super) fn viewer(
         &mut self,
@@ -10,6 +24,7 @@ impl Desktop {
         t: &SessionTelemetry,
         p: &Palette,
     ) {
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
         let w = ui.max_rect().width();
         let rtt = t
             .rtt_ms
@@ -152,6 +167,7 @@ impl Desktop {
             self.stop(ui.ctx());
             return;
         }
+        let notice = self.notice(ui);
         let active = self.session.as_ref().unwrap();
         if !t.control || self.input_epoch != t.host_epoch {
             self.input_epoch = t.host_epoch;
@@ -171,6 +187,10 @@ impl Desktop {
         } else {
             None
         };
+        let overlays = [
+            overlay.unwrap_or(Rect::NOTHING),
+            notice.unwrap_or(Rect::NOTHING),
+        ];
         self.render.tick();
         CentralPanel::no_frame()
             .frame(Frame::NONE.fill(Color32::BLACK))
@@ -188,9 +208,22 @@ impl Desktop {
                             self.render.count += 1;
                             self.render.ms = now.elapsed().as_secs_f32() * 1000.;
                         }
+                        let pointer = ui
+                            .ctx()
+                            .input(|i| i.pointer.hover_pos().filter(|_| i.focused));
+                        if hide_cursor(
+                            self.ui.hide_cursor,
+                            t.control,
+                            t.embedded_cursor,
+                            rect,
+                            &overlays,
+                            pointer,
+                        ) {
+                            ui.ctx().set_cursor_icon(CursorIcon::None);
+                        }
                         if t.control {
                             ui.ctx()
-                                .input(|i| self.input.forward(i, rect, active, overlay));
+                                .input(|i| self.input.forward(i, rect, active, &overlays));
                         }
                     } else {
                         centered(ui, ui.max_rect(), "正在等待首帧…", 16., WHITE)
@@ -256,6 +289,7 @@ impl Desktop {
                                         active.send_input(
                                             neardesk_protocol::InputEvent::ReleaseAllModifiers,
                                         );
+                                        self.input = Default::default();
                                         active.select_display(*id)
                                     }
                                     self.ui.displays = false;
@@ -265,5 +299,28 @@ impl Desktop {
                     }
                 }
             });
+    }
+}
+
+#[test]
+fn cursor_requires_remote_control_and_unobstructed_video() {
+    let region = Rect::from_min_size(pos2(0., 42.), vec2(1000., 1000.));
+    let video = crate::input_map::fit_video_rect(region, 1920, 1200);
+    let menu = Rect::from_min_size(video.min, vec2(200., 100.));
+    let hide = |enabled, control, embedded, pos| {
+        hide_cursor(enabled, control, embedded, video, &[menu], pos)
+    };
+    let center = Some(video.center());
+    assert!(hide(true, true, true, center));
+    assert!(!hide(false, true, true, center));
+    assert!(!hide(true, false, true, center));
+    assert!(!hide(true, true, false, center));
+    for pos in [
+        None,
+        Some(pos2(10., 15.)),
+        Some(region.min),
+        Some(menu.center()),
+    ] {
+        assert!(!hide(true, true, true, pos));
     }
 }

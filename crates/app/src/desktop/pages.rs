@@ -66,14 +66,50 @@ impl Desktop {
             }
         }
         label(ui, 0., 275., "Cmd ↔ Ctrl", 12., p.sub);
-        label(ui, 0., 312., "深色模式", 15., p.text);
-        if switch(ui, rect(ui, w - 44., 300., 44., 24.), "dark", self.ui.dark) {
+        label(ui, 0., 294., "深色模式", 15., p.text);
+        if switch(ui, rect(ui, w - 44., 282., 44., 24.), "dark", self.ui.dark) {
             self.ui.theme(ui)
         }
-        let r = rect(ui, 0., 345., w, 42.);
+        label(ui, 0., 332., "控制时隐藏本地光标", 15., p.text);
+        if switch(
+            ui,
+            rect(ui, w - 44., 320., 44., 24.),
+            "cursor",
+            self.ui.hide_cursor,
+        ) {
+            self.ui.hide_cursor = !self.ui.hide_cursor;
+        }
+        label(ui, 0., 376., "远程画质上限", 15., p.text);
+        use crate::session::Quality;
+        for (i, (text, preset)) in [
+            ("流畅清晰 1920×1200", Quality::Balanced),
+            ("原画超清 4K", Quality::Ultra),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = rect(ui, w - 302. + i as f32 * 156., 359., 146., 34.);
+            let a = hit(ui, r, text);
+            let selected = self.ui.quality == preset;
+            fill(
+                ui,
+                r,
+                8.,
+                if selected || a.hovered() {
+                    p.tint
+                } else {
+                    p.card
+                },
+            );
+            centered(ui, r, text, 13., if selected { p.accent } else { p.text });
+            if a.clicked() {
+                self.ui.quality = preset;
+            }
+        }
+        let r = rect(ui, 0., 410., w, 42.);
         let a = hit(ui, r, "advanced");
         fill(ui, r, 9., if a.hovered() { p.tint } else { p.card });
-        label(ui, 14., 366., "进阶选项 · 共享画质与调试", 14., p.text);
+        label(ui, 14., 431., "进阶选项 · 共享画质与调试", 14., p.text);
         icon(
             ui,
             if self.ui.advanced {
@@ -89,16 +125,16 @@ impl Desktop {
             self.ui.advanced = !self.ui.advanced
         }
         if self.ui.advanced {
-            label(ui, 0., 411., "帧率上限", 14., p.text);
+            label(ui, 0., 476., "帧率上限", 14., p.text);
             ui.put(
-                rect(ui, 75., 397., 100., 28.),
+                rect(ui, 75., 462., 100., 28.),
                 DragValue::new(&mut self.opts.fps)
                     .range(1..=60)
                     .suffix(" FPS"),
             );
-            label(ui, w / 2., 411., "码率上限", 14., p.text);
+            label(ui, w / 2., 476., "码率上限", 14., p.text);
             ui.put(
-                rect(ui, w / 2. + 74., 397., 125., 28.),
+                rect(ui, w / 2. + 74., 462., 125., 28.),
                 DragValue::new(&mut self.opts.bitrate_kbps)
                     .range(250..=50000)
                     .speed(50.)
@@ -106,7 +142,7 @@ impl Desktop {
             );
             if check(
                 ui,
-                448.,
+                513.,
                 "使用合成测试画面（禁用真实输入）",
                 self.opts.synthetic,
                 p,

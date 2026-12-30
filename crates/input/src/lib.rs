@@ -191,6 +191,8 @@ impl ModifierTracker {
 
 /// Low-level platform input injection backend trait.
 pub trait InputInjector: Send {
+    fn reset_pointer(&mut self) {}
+
     fn move_mouse_abs(&mut self, x: i32, y: i32) -> Result<(), InputError>;
     fn mouse_button(&mut self, button: MouseButton, pressed: bool) -> Result<(), InputError>;
     fn mouse_wheel(&mut self, delta_x: f32, delta_y: f32) -> Result<(), InputError>;
@@ -219,7 +221,10 @@ impl<I: InputInjector> SafeInputInjector<I> {
     }
 
     pub fn set_geometry(&mut self, geometry: DisplayGeometry) {
-        self.geometry = geometry;
+        if self.geometry != geometry {
+            self.backend.reset_pointer();
+            self.geometry = geometry;
+        }
     }
 
     #[must_use]
@@ -256,6 +261,7 @@ impl<I: InputInjector> SafeInputInjector<I> {
 
     /// Releases every modifier key currently believed to be pressed down.
     pub fn release_all_modifiers(&mut self) -> Result<(), InputError> {
+        self.backend.reset_pointer();
         let mut first_err = None;
         for key in self.modifiers.drain_held() {
             if let Err(e) = self.backend.key(key, false)
@@ -381,6 +387,24 @@ mod tests {
                 RecordedAction::MouseButton(MouseButton::Right, true),
                 RecordedAction::Key(PhysicalKey::ControlLeft, false),
             ]
+        );
+    }
+}
+
+// HID posting is asynchronous. Reading the system cursor immediately after a
+// move can still yield the previous point, including during a drag.
+#[cfg(any(test, target_os = "macos"))]
+fn button_point<T, E>(last: Option<T>, current: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    last.map_or_else(current, Ok)
+}
+
+#[test]
+fn button_point_falls_back_only_before_motion() {
+    assert_eq!(button_point(None, || Ok::<_, ()>((3, 4))), Ok((3, 4)));
+    for point in [(-120, 20), (-80, 40)] {
+        assert_eq!(
+            button_point(Some(point), || Err("stale HID location")),
+            Ok(point)
         );
     }
 }
