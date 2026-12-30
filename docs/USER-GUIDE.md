@@ -4,9 +4,9 @@
 
 ## 安装和授权
 
-- **Ubuntu 26** 在 deb 所在目录执行 `sudo apt install ./neardesk_0.1.0_amd64.deb`（其他架构替换文件名），再从应用菜单或终端运行 `neardesk`。X11 需可访问的 DISPLAY、XTEST 和可用图形驱动。Wayland 需桌面对应的 xdg-desktop-portal 后端、PipeWire、python3-dbus、python3-gi、gir1.2-gstreamer-1.0、gstreamer1.0-pipewire 和 gstreamer1.0-plugins-base。接受连接后还要在系统对话框选择屏幕并授权。仅授权录屏时无法控制，取消或撤销将中止采集。只支持 EIS 的合成器可能无法注入。用 `systemctl --user status xdg-desktop-portal pipewire`、`gst-inspect-1.0 pipewiresrc` 排查。
-- **macOS 14 及以上** 将 NearDesk.app 拖到「应用程序」。在「系统设置 → 隐私与安全性」为应用允许「屏幕与系统音频录制」和「辅助功能」，首页在权限不足时会显示两项检查结果。点击「打开录屏设置」和「打开辅助功能设置」会触发系统权限登记并打开对应设置页，开启开关后再点「重新检测」。录屏授权后请完全退出应用并重新打开。重装后仍显示未授权时，先点减号移除旧条目，再回到应用点击对应入口重新登记当前的 NearDesk.app。Sequoia 及更新版本如提示再次授权，按需确认。重打包或签名变更后检查系统权限列表，必要时移除旧条目并重新添加。临时签名仅用于本地测试，未经公证，遇到系统拦截请核实来源和签名。可从终端启动 Contents/MacOS/neardesk 传参。
-- **Windows** 将 NearDesk-windows.zip 解压到独立目录，运行 neardesk.exe，按需允许受信网络上的防火墙访问。检查系统截图权限、显卡驱动和 WGC 支持。普通权限进程无法控制更高权限窗口或 UAC 安全桌面。仅使用来源可信的构建。
+- **Ubuntu 24.04 及以上** 在 deb 所在目录执行 `sudo apt install ./neardesk_0.1.0_amd64.deb`，中文缺字时安装 `fonts-noto-cjk`，再从应用菜单或终端运行 `neardesk`。X11 需可访问的 DISPLAY、XTEST 和可用图形驱动。Wayland 需桌面对应的 xdg-desktop-portal 后端、PipeWire、python3-dbus、python3-gi、gir1.2-gstreamer-1.0、gstreamer1.0-pipewire 和 gstreamer1.0-plugins-base。接受连接后还要在系统对话框选择屏幕并授权。仅授权录屏时无法控制，取消或撤销将中止采集。只支持 EIS 的合成器可能无法注入。用 `systemctl --user status xdg-desktop-portal pipewire`、`gst-inspect-1.0 pipewiresrc` 排查。
+- **macOS 14 及以上** 按芯片解压 `NearDesk-0.1.0-macos-arm64.zip` 或 `NearDesk-0.1.0-macos-x86_64.zip`，将 NearDesk.app 拖到「应用程序」。在「系统设置 → 隐私与安全性」为应用允许「屏幕与系统音频录制」和「辅助功能」，首页在权限不足时会显示两项检查结果。点击「打开录屏设置」和「打开辅助功能设置」会触发系统权限登记并打开对应设置页，开启开关后再点「重新检测」。录屏授权后请完全退出应用并重新打开。重装后仍显示未授权时，先点减号移除旧条目，再回到应用点击对应入口重新登记当前的 NearDesk.app。Sequoia 及更新版本如提示再次授权，按需确认。重打包或签名变更后检查系统权限列表，必要时移除旧条目并重新添加。临时签名仅用于本地测试，未经公证，遇到系统拦截请核实来源和签名。可从终端启动 Contents/MacOS/neardesk 传参。
+- **Windows** 将 `NearDesk-0.1.0-windows-x64.zip` 解压到独立目录，运行 neardesk.exe，按需允许受信网络上的防火墙访问。检查系统截图权限、显卡驱动和 WGC 支持。普通权限进程无法控制更高权限窗口或 UAC 安全桌面。仅使用来源可信的构建。
 
 ## 从连接到结束
 
@@ -28,7 +28,7 @@
 
 默认使用公共中继，`--no-relay` 只尝试直连。源码根目录执行 `./deploy/iroh-relay/start-local-relay.sh dev`，检查 `curl -f http://127.0.0.1:3340/healthz`。本机两端填 `http://127.0.0.1:3340`，跨机器改为双方可达的局域网地址，检查防火墙、端口和路由。开发 HTTP 仅用于可信测试网络，公网部署请配置 HTTPS 和有效证书。用 `neardesk --headless-loopback-bench --relay-url http://127.0.0.1:3340 --frames 60` 验证中继。桌面 HUD 显示 P2P 或 Relay、RTT、码率和丢帧。连接失败先检查版本、连接码是否完整和被控端是否仍在等待。
 
-主控端在「高级设置」选择下次连接的画质。双方都支持会话内切换时，点击顶栏的当前画质可直接换档。旧版被控端可能因无法识别切换请求而断开连接，建议先升级双方。被控端等比缩小超出上限的画面，小屏保持原尺寸。竖屏也受高度上限限制。切换显示器后，指针仍覆盖完整桌面。
+主控端在「高级设置」选择下次连接的画质。双方都支持会话内切换时，点击顶栏的当前画质可实时切换档位，无需重连。旧版被控端可能因无法识别切换请求而断开连接，建议先升级双方。被控端等比缩小超出上限的画面，小屏保持原尺寸。竖屏也受高度上限限制。切换显示器后，指针仍覆盖完整桌面。
 
 | 远程画质 | 分辨率上限 | 自动模式目标码率上限 |
 | --- | --- | --- |

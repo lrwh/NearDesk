@@ -59,18 +59,19 @@ cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --w
 
 ## 连接授权与打包
 
-代打包请先看[三端 Release 打包说明](docs/PACKAGING.md)，其中包含 macOS 原生构建、临时签名、验证和回传步骤。
+从 [GitHub Releases](https://github.com/lrwh/NearDesk/releases) 下载对应平台的包，安装前用 `SHA256SUMS.txt` 核对哈希。自行构建请看[三端 Release 打包说明](docs/PACKAGING.md)，其中包含 macOS 原生构建、临时签名、验证和回传步骤。
 
 参阅[安装、权限和三端联调指南](docs/USER-GUIDE.md)与[连接授权与剪贴板同步测试](docs/M3-VALIDATION.md)。请在两端使用相同版本的 NearDesk。核对主控 NodeId，再选择允许控制、仅查看或拒绝。顶部可一键断开或切换权限。控制模式默认双向同步新复制的 UTF-8 文本（每条最多 1 MiB），处理敏感信息前取消勾选。仅查看或任一端关闭时双方暂停。主控工具栏可切换 Cmd ↔ Ctrl，跨 macOS 默认开启，CLI 用 `--swap-cmd-ctrl false` 关闭。`--auto-accept` 仅可配合进程内合成回环基准，桌面连接始终需要确认。
 
 各平台在源码根目录执行对应脚本，产物在 `target/dist`，默认使用本机构建的 release 版本。
 
-- Ubuntu 26 运行 `./packaging/linux/package-deb.sh`，用 apt 安装本地 deb。
-- macOS 14+ 运行 `ADHOC_SIGN=1 ./packaging/macos/package-app.sh`，省略环境变量可跳过临时签名。
-- Windows PowerShell 运行 `./packaging/windows/package-zip.ps1`，解压后启动 neardesk.exe。
+- Ubuntu 24.04 及以上运行 `./packaging/linux/package-deb.sh`，用 `sudo apt install ./target/dist/neardesk_0.1.0_amd64.deb` 安装 x64 包，中文缺字时安装 `fonts-noto-cjk`。
+- macOS 14+ 运行 `ADHOC_SIGN=1 ./packaging/macos/package-app.sh`，省略环境变量可跳过临时签名。发布包按芯片选择 `NearDesk-0.1.0-macos-arm64.zip` 或 `NearDesk-0.1.0-macos-x86_64.zip`。
+- Windows PowerShell 运行 `./packaging/windows/package-zip.ps1`，发布包为 `NearDesk-0.1.0-windows-x64.zip`，解压后启动 neardesk.exe。
 
 ## 画质和性能
 
+- 默认「流畅」档上限为 1920×1200、6000 kbps。双方支持时可在顶栏实时切档，缩放时默认开启 CAS 文字锐化。
 - 顶部状态栏可切换显示器，查看接收帧率、渲染提交帧率、码率、丢帧及覆盖数。
 - OpenH264 默认启用四线程流畅模式。可用 `NEARDESK_OPENH264=screen` 切换编码策略，用 `NEARDESK_THREADS=2` 调节线程数。无变化时停止发送视频，输入或变化会恢复发送。
 - 硬件编解码与 Wayland 分别由 `hwcodec` 和 `wayland-pipewire` 启用。参阅 [硬件编解码与 Wayland 配置](docs/M2-VALIDATION.md) 了解运行时依赖、硬件探测和持久 FFmpeg 的冷启动与稳态性能。

@@ -79,7 +79,7 @@ cargo --version
   test -s "$app/Contents/Resources/USER-GUIDE.md"
   codesign --verify --deep --strict --verbose=2 "$app"
   codesign -dv --verbose=4 "$app" 2>&1 | grep '^Signature=adhoc'
-  zip="NearDesk-0.1.0-macOS-$arch.zip"
+  zip="NearDesk-0.1.0-macos-$arch.zip"
   ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
   unzip -tq "$zip"
   shasum -a 256 "$zip" > "$zip.sha256"
@@ -133,7 +133,8 @@ $ErrorActionPreference = 'Stop'
 Remove-Item Env:CARGO_BUILD_TARGET, Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
 rustc -vV
 & .\packaging\windows\package-zip.ps1
-$zip = 'target\dist\NearDesk-windows.zip'
+$zip = 'target\dist\NearDesk-0.1.0-windows-x64.zip'
+Move-Item -LiteralPath 'target\dist\NearDesk-windows.zip' -Destination $zip -Force
 $dir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 Expand-Archive -LiteralPath $zip -DestinationPath $dir
 Get-ChildItem $dir
