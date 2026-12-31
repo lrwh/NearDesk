@@ -2007,7 +2007,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn refresh_revokes_pending_and_connected_and_rejects_old_handshake() -> anyhow::Result<()>
     {
-        let identity = Identity::desktop()?;
+        let dir = tempfile::tempdir()?;
+        let open = || Identity::open(Some(dir.path().join("host_identity.json")));
+        let identity = open()?;
         let old = listen(identity.clone());
         let first = code(&old).await;
         let waiting = dial(first.clone());
@@ -2026,11 +2028,30 @@ mod tests {
         a.session_token = b.session_token;
         assert!(a == b);
         // Observe token comparison on the live replacement listener, not just a client timeout.
-        let denied = dial(first);
-        until(|| host.snapshot().rejected_token).await;
-        until(|| denied.snapshot().state == ConnectionState::Error("expired ticket".into())).await;
-        assert!(host.snapshot().pending.is_none());
-        drop(denied);
+        let mut variant = ConnectionTicket::decode_string(&first)?;
+        variant.direct_addrs.push(("127.0.0.1:1").parse()?);
+        variant.direct_addrs.reverse();
+        let variants = [first, variant.encode_string()?];
+        for raw in &variants {
+            let denied = dial(raw.clone());
+            until(|| host.snapshot().rejected_token).await;
+            until(|| denied.snapshot().state == ConnectionState::Error("expired ticket".into()))
+                .await;
+            assert!(host.snapshot().pending.is_none());
+            drop(denied);
+        }
+        drop(host);
+        drop(identity.listener.lock().await);
+        drop(identity);
+        let identity = open()?;
+        let host = listen(identity.clone());
+        assert!(code(&host).await == second);
+        for raw in variants {
+            let denied = dial(raw);
+            until(|| denied.snapshot().state == ConnectionState::Error("expired ticket".into()))
+                .await;
+            assert!(host.snapshot().pending.is_none());
+        }
         let client = dial(second);
         until(|| host.snapshot().pending.is_some()).await;
         host.answer(host.snapshot().pending.unwrap().0, Some(true));

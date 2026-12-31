@@ -58,29 +58,29 @@ impl Desktop {
             p.text,
         );
         label(ui, split + 20., ch + 26., "仅发给信任的人", 12., p.sub);
-        if (!sharing || t.ticket.is_some())
-            && tool(
-                ui,
-                rect(
-                    ui,
-                    if sharing { 131. } else { split - 43. },
-                    if sharing { ch + 11. } else { 63. },
-                    30.,
-                    30.,
-                ),
-                if live {
-                    "断开并刷新连接码"
-                } else {
-                    "刷新连接码，作废旧码"
-                },
-                Icon::Refresh,
-                p.accent,
-            )
-        {
+        let revoke = rect(ui, split - 121., 65., 112., 28.);
+        let action = hit(ui, revoke, "revoke")
+            .on_hover_text("撤销所有旧码并断开当前共享，地址自动更新不会撤销旧码");
+        if action.hovered() {
+            fill(ui, revoke, 6., p.tint);
+        }
+        centered(
+            ui,
+            revoke,
+            if live {
+                "断开并作废旧码"
+            } else {
+                "刷新并作废旧码"
+            },
+            13.,
+            p.accent,
+        );
+        if action.clicked() {
             self.refresh_code(ui);
             return;
         }
         if sharing && let Some(ticket) = &t.ticket {
+            label(ui, 135., ch + 26., "地址更新不撤销旧码", 12., p.sub);
             let copied = self
                 .ui
                 .copied

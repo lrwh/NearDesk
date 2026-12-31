@@ -14,15 +14,19 @@ pub(super) fn relays(
     if matches!(mode, RelaySelection::Disabled) {
         return Vec::new();
     }
+    let mut configured = configured.to_vec();
+    configured.sort();
+    configured.dedup();
     let Some(first) = configured.first() else {
         return home.min().into_iter().collect();
     };
+    // Two configured hints fit the existing budget. Their readiness is
+    // reported separately, so racing handshakes cannot reorder the ticket.
+    if configured.len() <= 2 {
+        return configured;
+    }
     let mut urls = vec![first.clone()];
-    // The endpoint can actually be listening on a different configured relay.
-    if configured.len() > 1
-        && let Some(active) = home.filter(|url| configured.contains(url)).min()
-        && active != *first
-    {
+    if let Some(active) = home.filter(|u| u != first && configured.contains(u)).min() {
         urls.push(active);
     }
     urls
@@ -31,6 +35,9 @@ pub(super) fn relays(
 fn virtual_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
+        "awdl",
+        "llw",
+        "anpi",
         "docker",
         "br-",
         "bridge",
@@ -137,7 +144,10 @@ pub(super) fn direct(
             }
             // Global unicast only. In particular exclude ULA, link-local and mapped IPv4.
             IpAddr::V6(v6) if v6.segments()[0] >> 13 == 1 && has_interfaces => {
-                global_v6.push((kind != Some(Local::Default), addr));
+                // Global addresses need neither a Darwin interface index nor flow label.
+                let normalized = SocketAddr::new(ip, addr.port());
+                let same_port = bound.iter().any(|b| b.is_ipv6() && b.port() == addr.port());
+                global_v6.push((kind != Some(Local::Default), !same_port, normalized));
             }
             _ => {}
         }
@@ -150,7 +160,7 @@ pub(super) fn direct(
         .min()
         .into_iter()
         .chain(lan.into_iter().take(2).map(|(_, addr)| addr))
-        .chain(global_v6.into_iter().min().map(|(_, addr)| addr))
+        .chain(global_v6.into_iter().min().map(|(_, _, addr)| addr))
         .take(if disabled { 4 } else { 3 })
         .collect();
     if disabled && selected.is_empty() {
@@ -324,6 +334,14 @@ mod tests {
         let a = "https://a.example/".to_string();
         let b = "https://b.example/".to_string();
         let configured = vec![a.clone(), a.clone(), b.clone()];
+        assert_eq!(
+            relays(
+                &Custom(configured.clone()),
+                &[b.clone(), a.clone()],
+                std::iter::empty()
+            ),
+            [a.clone(), b.clone()]
+        );
         let home = || [b.clone(), b.clone()].into_iter();
         assert_eq!(
             relays(&DefaultPublic, &[], home()),
@@ -340,7 +358,32 @@ mod tests {
                 &configured,
                 configured.clone().into_iter()
             ),
-            [a]
+            [a.clone(), b.clone()]
+        );
+    }
+}
+
+#[test]
+fn darwin_scopes_and_transient_interfaces_do_not_change_global_hint() {
+    let mut iface = Interface::dummy();
+    iface.name = "awdl0".into();
+    iface.ipv6.push("2001:db8::1/64".parse().unwrap());
+    let expected: SocketAddr = "[2001:db8::2]:45123".parse().unwrap();
+    for scope in [2, 11] {
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "2001:db8::2".parse().unwrap(),
+            45123,
+            0,
+            scope,
+        ));
+        assert_eq!(
+            direct(
+                &RelaySelection::Disabled,
+                ["[2001:db8::1]:45123".parse().unwrap(), scoped].into_iter(),
+                &[],
+                || vec![iface.clone()]
+            ),
+            [expected]
         );
     }
 }
