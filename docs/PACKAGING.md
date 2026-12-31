@@ -1,4 +1,4 @@
-# NearDesk 0.1.0 三端 Release 打包说明
+# NearDesk 0.1.1 三端 Release 打包说明
 
 代打包 Mac 版请完成第 1 至 3 节。优先使用 Apple Silicon Mac 生成 arm64 包。Intel Mac 生成 x86_64 包，两者各自只含一个架构。本文提供操作步骤，macOS 构建和真机运行结果需由代打包人确认。
 
@@ -18,7 +18,7 @@ grep -E '^(version|rust-version) =' Cargo.toml
 grep 'name = "neardesk-app"' crates/app/Cargo.toml
 ```
 
-确认两个提交号相同、工作树干净、应用包名为 `neardesk-app`、版本为 0.1.0、最低 Rust 为 1.92。记录本次构建的提交号。任一不符或命令报错，请暂停并核对来源。
+确认两个提交号相同、工作树干净、应用包名为 `neardesk-app`、版本为 0.1.1、最低 Rust 为 1.92。记录本次构建的提交号。任一不符或命令报错，请暂停并核对来源。
 
 三端均需原生 Rust 和 Cargo 1.92 以上（含 1.92，建议 1.93）、C/C++ 编译器。首次构建需联网下载 Cargo.lock 锁定的 crates.io 依赖，不要执行 cargo update。运行时若要用硬件编解码，另备 FFmpeg、ffprobe 和相应驱动。打包无需中继凭据、连接码或屏幕录制权限。
 
@@ -97,7 +97,7 @@ cargo --version
 
 ## 3. 回传与排错
 
-看到「归档验证完成」后，私下回传输出目录中的 DMG 和对应的 .sha256 文件，注明架构、提交号、macOS 版本以及是否实际启动过。接收者将两份文件放在同一目录，执行 `shasum -a 256 -c 文件名.dmg.sha256`。双击对应芯片的 `NearDesk-0.1.0-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.0-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「隐私与安全性」授权屏幕录制和辅助功能，完全退出并重启应用。
+看到「归档验证完成」后，私下回传输出目录中的 DMG 和对应的 .sha256 文件，注明架构、提交号、macOS 版本以及是否实际启动过。接收者将两份文件放在同一目录，执行 `shasum -a 256 -c 文件名.dmg.sha256`。双击对应芯片的 `NearDesk-0.1.1-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.1-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「隐私与安全性」授权屏幕录制和辅助功能，完全退出并重启应用。
 
 - 找不到 Swift、SDK 或框架时，检查 `xcode-select -p` 及 Xcode 首次设置。若安装了多套 Xcode，可在当前终端设置 `DEVELOPER_DIR` 指向选定 Xcode 的 Contents/Developer。
 - 架构不符或找不到 Release 二进制时，核对原生工具链，检查 Cargo 配置是否自定义了 build.target 或输出路径。不要拿 debug 文件替代。
@@ -114,7 +114,7 @@ cargo --version
   unset NEARDESK_BIN RA_BIN CARGO_BUILD_TARGET CARGO_TARGET_DIR
   test "$(dpkg --print-architecture)" = amd64
   bash packaging/linux/package-deb.sh
-  deb=target/dist/neardesk_0.1.0_amd64.deb
+  deb=target/dist/neardesk_0.1.1_amd64.deb
   dpkg-deb -I "$deb"
   dpkg-deb -c "$deb"
   dir=$(mktemp -d)
@@ -140,7 +140,7 @@ Get-FileHash -Algorithm SHA256 target/dist/NearDesk-*-windows-x64-setup.exe
 dumpbin /headers target/release/neardesk.exe
 ```
 
-确认机器类型为 8664 (x64)，子系统为 Windows GUI。双击 `NearDesk-0.1.0-windows-x64-setup.exe` 按向导安装。默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。在干净的目标机检查开始菜单、可选桌面快捷方式和安装目录中的 neardesk.exe、README.md、README.zh-CN.md、USER-GUIDE.md、unins000.exe。用 PowerShell 执行 `./neardesk.exe --help | Out-Host`，确认有帮助文本并检查退出码。通过「应用和功能」卸载并确认安装目录已清除。
+确认机器类型为 8664 (x64)，子系统为 Windows GUI。双击 `NearDesk-0.1.1-windows-x64-setup.exe` 按向导安装。默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。在干净的目标机检查开始菜单、可选桌面快捷方式和安装目录中的 neardesk.exe、README.md、README.zh-CN.md、USER-GUIDE.md、unins000.exe。用 PowerShell 执行 `./neardesk.exe --help | Out-Host`，确认有帮助文本并检查退出码。通过「应用和功能」卸载并确认安装目录已清除。
 
 ## 6. 自动验证与发布
 

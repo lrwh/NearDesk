@@ -3508,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-graphics 0.25.0",
  "neardesk-protocol",
@@ -3551,7 +3551,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-codec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "neardesk-capture",
  "neardesk-protocol",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-input"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-graphics 0.25.0",
  "enigo",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "postcard",
@@ -3584,7 +3584,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "iroh",
