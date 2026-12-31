@@ -252,7 +252,7 @@ impl Desktop {
         } else if self.ui.panel == PanelKind::Quality {
             Some(Rect::from_min_size(
                 ui.max_rect().min + vec2(210., 52.),
-                vec2(296., 420.),
+                vec2(296., 384.),
             ))
         } else if self.ui.panel == PanelKind::Displays {
             Some(Rect::from_min_size(
@@ -468,7 +468,6 @@ impl Desktop {
                             12.,
                             p.sub,
                         );
-                        self.ui.language_picker(ui, p, 66., 378.);
                     } else if self.ui.panel == PanelKind::Diagnostics {
                         title(ui, 17., 24., lang.text(Msg::Diagnostics), 16., p.text);
                         if tool(

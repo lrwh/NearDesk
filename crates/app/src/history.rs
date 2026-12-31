@@ -23,6 +23,10 @@ pub fn device(raw: &str) -> Option<String> {
     )
 }
 impl Entry {
+    pub fn can_reconnect(&self) -> bool {
+        self.saved || self.ticket.is_some()
+    }
+
     pub fn matches(&self, raw: &str) -> bool {
         device(raw).is_some_and(|id| {
             self.device.as_ref().map_or_else(
@@ -204,6 +208,13 @@ fn history_keeps_credentials_in_memory_only() {
     assert!(!json.contains("ra3:") && !json.contains("ticket"));
     let loaded = History::load(Some(path.clone()));
     assert!(loaded.entries[0].ticket.is_none());
+    assert!(!loaded.entries[0].can_reconnect());
+    assert!(h.entries[0].can_reconnect());
+    h.entries[0].saved = true;
+    h.save().unwrap();
+    let restarted = History::load(Some(path.clone()));
+    assert!(restarted.entries[0].can_reconnect());
+    assert!(restarted.entries[0].ticket.is_none());
     assert_eq!(loaded.entries[0].alias, "办公");
     h.entries[0].alias = "ra3:secret".into();
     assert!(h.save().is_err());

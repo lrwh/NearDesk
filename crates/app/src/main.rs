@@ -16,6 +16,7 @@ mod latest_frame;
 mod permissions;
 mod render;
 mod session;
+mod update;
 mod view;
 
 use clap::{Parser, ValueEnum};
