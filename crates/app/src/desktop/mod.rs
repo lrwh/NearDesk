@@ -1,3 +1,4 @@
+use crate::language::{Language, Msg};
 mod home;
 mod pages;
 mod viewer;
@@ -48,7 +49,8 @@ pub struct State {
     hostname: String,
     reveal: bool,
     copied: Option<Instant>,
-    message: Option<(&'static str, Instant)>,
+    language: Language,
+    message: Option<(Msg, Instant)>,
     panel: PanelKind,
 }
 impl Default for State {
@@ -62,7 +64,7 @@ impl Default for State {
                     .ok()
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             })
-            .unwrap_or_else(|| "本机".into());
+            .unwrap_or_default();
         Self {
             page: Page::Home,
             dark: false,
@@ -79,6 +81,7 @@ impl Default for State {
             hostname,
             reveal: false,
             copied: None,
+            language: Language::load(),
             message: None,
             panel: PanelKind::Closed,
         }
@@ -93,7 +96,7 @@ impl State {
         self.message = None;
         self.panel = PanelKind::Closed;
     }
-    pub(super) fn notify(&mut self, text: &'static str) {
+    pub(super) fn notify(&mut self, text: Msg) {
         self.message = Some((text, Instant::now()))
     }
     fn theme(&mut self, ui: &Ui) {
@@ -101,7 +104,32 @@ impl State {
         ui.ctx()
             .set_theme(if self.dark { Theme::Dark } else { Theme::Light })
     }
+    fn language_picker(&mut self, ui: &Ui, p: &Palette, x: f32, y: f32) {
+        for (i, (language, name)) in [
+            (Language::English, "English"),
+            (Language::Chinese, "简体中文"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = rect(ui, x + i as f32 * 84., y, 80., 32.);
+            let a = hit(ui, r, name);
+            let selected = self.language == language;
+            if selected || a.hovered() {
+                fill(ui, r, 8., p.tint);
+            }
+            centered(ui, r, name, 14., if selected { p.accent } else { p.text });
+            if !selected && a.clicked() {
+                self.language = language;
+                if language.save().is_err() {
+                    self.notify(Msg::SaveLanguage);
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     fn sidebar(&mut self, ui: &mut Ui, p: &Palette) {
+        let lang = self.language;
         let h = ui.max_rect().height();
         fill(ui, rect(ui, 191., 0., 1., h), 0., p.line);
         label(
@@ -115,7 +143,7 @@ impl State {
         if tool(
             ui,
             rect(ui, 144., 9., 30., 30.),
-            "切换浅色 / 深色",
+            lang.text(Msg::Theme),
             Icon::Moon,
             p.sub,
         ) {
@@ -124,7 +152,11 @@ impl State {
         let center = rect(ui, 64., 49., 64., 64.).center();
         ui.painter().circle_filled(center, 32., BLUE);
         icon(ui, Icon::Screen, center, 33., WHITE);
-        let mut name = self.hostname.clone();
+        let mut name = if self.hostname.is_empty() {
+            lang.text(Msg::Local).into()
+        } else {
+            self.hostname.clone()
+        };
         while ui
             .painter()
             .layout_no_wrap(name.clone(), FontId::proportional(16.), p.text)
@@ -134,14 +166,14 @@ impl State {
         {
             name.pop();
         }
-        if name != self.hostname {
+        if !self.hostname.is_empty() && name != self.hostname {
             name.push('…')
         }
         centered(ui, rect(ui, 0., 122., 192., 26.), &name, 16., p.text);
         pill(
             ui,
-            rect(ui, 17., 157., 52., 23.),
-            "自用版",
+            rect(ui, 12., 157., 74., 23.),
+            lang.text(Msg::Personal),
             if self.dark {
                 p.accent
             } else {
@@ -151,15 +183,15 @@ impl State {
         );
         pill(
             ui,
-            rect(ui, 75., 157., 100., 23.),
-            "端到端加密",
+            rect(ui, 90., 157., 90., 23.),
+            lang.text(Msg::Encrypted),
             p.ok,
             GREEN.gamma_multiply(0.1),
         );
         for (i, (page, text, symbol)) in [
-            (Page::Home, "远程控制", Icon::Screen),
-            (Page::History, "最近连接", Icon::Clock),
-            (Page::Settings, "高级设置", Icon::Gear),
+            (Page::Home, lang.text(Msg::Home), Icon::Screen),
+            (Page::History, lang.text(Msg::History), Icon::Clock),
+            (Page::Settings, lang.text(Msg::Settings), Icon::Gear),
         ]
         .into_iter()
         .enumerate()
@@ -177,6 +209,9 @@ impl State {
                 self.page = page
             }
         }
+        if self.page != Page::Settings {
+            self.language_picker(ui, p, 14., h - 122.);
+        }
         icon(
             ui,
             Icon::Brand,
@@ -190,6 +225,7 @@ impl State {
 
 impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let lang = self.ui.language;
         let p = Palette::new(self.ui.dark);
         let t = self.frame_snapshot(ui.ctx());
         let connected = t.state == Status::Connected;
@@ -198,14 +234,14 @@ impl eframe::App for Desktop {
         }
         if self.refreshing && t.ticket.is_some() {
             self.refreshing = false;
-            self.ui.notify("已刷新连接码，旧连接码已失效");
+            self.ui.notify(Msg::Refreshed);
         }
         self.handle_end(ui.ctx(), &t);
         if connected && !self.ui.host {
             if !self.ui.recorded {
                 self.ui.recorded = true;
                 if self.ui.history.remember(&self.opts.ticket).is_err() {
-                    self.ui.notify("最近连接保存失败")
+                    self.ui.notify(Msg::HistoryFailed)
                 } else if self.ui.history.entries.first().is_some_and(|e| e.saved) {
                     self.history_action(0, Action::Store, ui.ctx());
                 }
@@ -230,17 +266,21 @@ impl eframe::App for Desktop {
                     match self.ui.page {
                         Page::Home => self.home(ui, &t, &p),
                         Page::Settings => {
-                            ScrollArea::vertical().show(ui, |ui| {
-                                ui.set_min_height(if self.ui.advanced { 538. } else { 460. });
-                                self.settings(ui, &p);
-                            });
+                            // Painted labels do not contribute to the measured content width.
+                            ui.spacing_mut().scroll.floating = false;
+                            ScrollArea::vertical()
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_min_height(if self.ui.advanced { 538. } else { 460. });
+                                    self.settings(ui, &p);
+                                });
                         }
                         Page::History => self.history(ui, &p),
                     }
                 });
             if let Some((id, node)) = &t.pending
                 && let Some(active) = &self.session
-                && consent(ui.ctx(), &p, active, &t, *id, node)
+                && consent(self.ui.language, ui.ctx(), &p, active, &t, *id, node)
             {
                 self.refresh_code(ui);
             }
@@ -262,14 +302,14 @@ impl eframe::App for Desktop {
                             42.,
                             15.,
                             if waiting {
-                                "等待对方确认"
+                                lang.text(Msg::Waiting)
                             } else {
-                                "正在建立连接"
+                                lang.text(Msg::Connecting)
                             },
                             20.,
                             p.text,
                         );
-                        label(ui, 0., 55., "请让对方核对本机节点指纹后再授权", 14., p.sub);
+                        label(ui, 0., 55., lang.text(Msg::VerifyLocal), 14., p.sub);
                         fill(ui, rect(ui, 0., 76., 340., 44.), 9., p.tint);
                         mono(
                             ui,
@@ -285,7 +325,7 @@ impl eframe::App for Desktop {
                             fill(ui, cancel, 9., p.card)
                         }
                         outline(ui, cancel, 9., p.edge);
-                        centered(ui, cancel, "取消连接", 15., p.text);
+                        centered(ui, cancel, lang.text(Msg::Cancel), 15., p.text);
                         if a.clicked() {
                             self.stop(ui.ctx())
                         }
@@ -317,7 +357,12 @@ impl Desktop {
                             .corner_radius(9.)
                             .inner_margin(10)
                             .show(ui, |ui| {
-                                ui.add(Label::new(RichText::new(text).color(WHITE)).extend())
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(self.ui.language.text(text)).color(WHITE),
+                                    )
+                                    .extend(),
+                                )
                             });
                     });
                 ui.ctx().request_repaint_after(Duration::from_millis(150));
@@ -343,42 +388,41 @@ impl Desktop {
             .as_ref()
             .is_none_or(|id| id.refresh().is_err())
         {
-            self.ui
-                .notify("刷新失败，旧码未撤销，请检查配置权限或其他实例");
+            self.ui.notify(Msg::RefreshFailed);
         } else if listening {
             self.refreshing = true;
             self.start(Mode::Host, ui.ctx());
         } else {
-            self.ui.notify("已刷新连接码，旧连接码已失效");
+            self.ui.notify(Msg::Refreshed);
         }
     }
     fn handle_end(&mut self, ctx: &Context, t: &SessionTelemetry) {
         if let Status::Error(e) = &t.state {
             let message = if self.refreshing {
-                "旧码已撤销，新监听启动失败，请重新开启共享"
+                Msg::ListenerFailed
             } else if e.starts_with("identity") {
-                "无法保存本机身份，已停止共享"
+                Msg::IdentityFailed
             } else if e == "expired ticket" {
                 self.opts.ticket.clear();
-                "连接码已失效，请在最近连接中粘贴新码更新"
+                Msg::Expired
             } else if e == "access denied" {
-                "对方已拒绝请求或确认超时"
+                Msg::Denied
             } else if e == "missing relay" {
-                "连接码缺少中继，请等对方中继就绪后重新复制，或配置自定义中继"
+                Msg::MissingRelay
             } else if e.starts_with("invalid ticket") {
-                "连接码无效，请重新粘贴"
+                Msg::Invalid
             } else if e.starts_with("bind") {
-                "网络初始化失败，请检查中继地址和网络"
+                Msg::NetworkFailed
             } else if self.ui.host {
-                "无法共享，请检查屏幕录制及输入权限"
+                Msg::ShareFailed
             } else {
-                "连接失败、请求被拒绝或超时，请核对连接码和网络"
+                Msg::ConnectFailed
             };
             self.stop(ctx);
             self.ui.notify(message);
         } else if self.session.is_some() && t.state == Status::Idle {
             self.stop(ctx);
-            self.ui.notify("连接已结束")
+            self.ui.notify(Msg::Ended)
         }
     }
     fn stop(&mut self, ctx: &Context) {
@@ -402,6 +446,7 @@ impl Desktop {
         }
     }
     fn host_bar(&mut self, ui: &Ui, t: &SessionTelemetry, p: &Palette) {
+        let lang = self.ui.language;
         let w = ui.max_rect().width();
         fill(ui, rect(ui, 0., 0., w, 40.), 9., RED.gamma_multiply(0.09));
         icon(
@@ -416,9 +461,9 @@ impl Desktop {
             38.,
             20.,
             if t.control {
-                "正在被远程控制"
+                lang.text(Msg::Controlled)
             } else {
-                "仅查看共享中"
+                lang.text(Msg::Viewing)
             },
             15.,
             p.text,
@@ -427,16 +472,21 @@ impl Desktop {
             ui,
             rect(ui, w - 224., 4., 126., 32.),
             if t.control {
-                "切换为仅查看"
+                lang.text(Msg::Downgrade)
             } else {
-                "允许控制"
+                lang.text(Msg::Allow)
             },
             BLUE,
         ) && let Some(a) = &self.session
         {
             a.set_control(!t.control)
         }
-        if button(ui, rect(ui, w - 90., 4., 86., 32.), "断开", RED) {
+        if button(
+            ui,
+            rect(ui, w - 90., 4., 86., 32.),
+            lang.text(Msg::End),
+            RED,
+        ) {
             self.stop(ui.ctx())
         }
     }
@@ -461,6 +511,7 @@ fn mono(ui: &Ui, x: f32, y: f32, text: &str, size: f32, c: Color32) {
     );
 }
 fn consent(
+    lang: Language,
     ctx: &Context,
     p: &Palette,
     active: &super::session::ActiveSession,
@@ -494,12 +545,12 @@ fn consent(
             refresh = tool(
                 ui,
                 rect(ui, 376., 0., 32., 32.),
-                "拒绝并刷新连接码",
+                lang.text(Msg::RejectRefresh),
                 Icon::Refresh,
                 p.accent,
             );
-            title(ui, 39., 15., "收到远程协助请求", 20., p.text);
-            label(ui, 0., 57., "请向对方核对已认证的节点指纹", 14., p.sub);
+            title(ui, 39., 15., lang.text(Msg::Request), 20., p.text);
+            label(ui, 0., 57., lang.text(Msg::VerifyPeer), 14., p.sub);
             fill(ui, rect(ui, 0., 77., 408., 46.), 9., p.tint);
             mono(ui, 16., 100., node, 21., p.accent);
             label(
@@ -507,21 +558,14 @@ fn consent(
                 0.,
                 143.,
                 if t.clipboard {
-                    "允许控制后可双向同步新剪贴板文本 (1 MiB)"
+                    lang.text(Msg::ConsentClip)
                 } else {
-                    "剪贴板同步已关闭"
+                    lang.text(Msg::NoSync)
                 },
                 14.,
                 p.text,
             );
-            label(
-                ui,
-                0.,
-                177.,
-                format!("{} 秒后自动拒绝", left.ceil() as u32),
-                13.,
-                p.sub,
-            );
+            label(ui, 0., 177., lang.countdown(left.ceil() as u32), 13., p.sub);
             fill(ui, rect(ui, 119., 175., 289., 5.), 3., p.line);
             fill(ui, rect(ui, 119., 175., 289. * left / 30., 5.), 3., BLUE);
             let view = rect(ui, 146., 210., 138., 42.);
@@ -530,18 +574,72 @@ fn consent(
                 fill(ui, view, 9., p.tint)
             }
             outline(ui, view, 9., p.edge);
-            centered(ui, view, "仅允许查看", 15., p.text);
-            if button(ui, rect(ui, 0., 210., 134., 42.), "允许控制", BLUE) {
+            centered(ui, view, lang.text(Msg::ViewOnly), 15., p.text);
+            if button(
+                ui,
+                rect(ui, 0., 210., 134., 42.),
+                lang.text(Msg::Allow),
+                BLUE,
+            ) {
                 active.answer(id, Some(true))
             }
             if a.clicked() {
                 active.answer(id, Some(false))
             }
-            if button(ui, rect(ui, 296., 210., 112., 42.), "拒绝", RED) {
+            if button(
+                ui,
+                rect(ui, 296., 210., 112., 42.),
+                lang.text(Msg::Reject),
+                RED,
+            ) {
                 active.answer(id, None)
             }
         });
     refresh
+}
+
+#[test]
+fn switch_language_with_unavailable_storage_keeps_session_state() {
+    // Tests have no configuration path. Exercise both real selector buttons.
+    let ctx = Context::default();
+    let mut state = State {
+        host: true,
+        panel: PanelKind::Quality,
+        clipboard: false,
+        ..Default::default()
+    };
+    assert_eq!(state.language, Language::English);
+    for (x, expected) in [(120., Language::Chinese), (40., Language::English)] {
+        let pos = pos2(x, 16.);
+        for events in [
+            vec![Event::PointerMoved(pos)],
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ] {
+            let _ = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    state.language_picker(ui, &Palette::new(false), 0., 0.);
+                },
+            );
+        }
+        assert_eq!(state.language, expected);
+        assert_eq!(state.message.unwrap().0, Msg::SaveLanguage);
+        assert!(state.host && state.panel == PanelKind::Quality && !state.clipboard);
+    }
 }
 
 #[test]
@@ -632,15 +730,17 @@ mod standby_tests {
     async fn precise_connection_errors() {
         let mut app = desktop();
         let ctx = Context::default();
-        for (error, hint) in [
-            ("missing relay", "缺少中继"),
-            ("expired ticket", "失效"),
-            ("access denied", "拒绝"),
+        for (error, english, chinese) in [
+            ("missing relay", "No relay", "缺少中继"),
+            ("expired ticket", "expired", "失效"),
+            ("access denied", "declined", "拒绝"),
         ] {
             let mut t = SessionTelemetry::default();
             t.state = Status::Error(error.into());
             app.handle_end(&ctx, &t);
-            assert!(app.ui.message.unwrap().0.contains(hint));
+            let msg = app.ui.message.unwrap().0;
+            assert!(Language::Chinese.text(msg).contains(chinese));
+            assert!(Language::English.text(msg).contains(english));
         }
     }
 

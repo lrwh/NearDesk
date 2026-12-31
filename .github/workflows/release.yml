@@ -135,7 +135,7 @@ jobs:
           $silent = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
           $install = Start-Process -FilePath $env:PACKAGE -ArgumentList ($silent + "/DIR=$dir") -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Install failed: $($install.ExitCode)" }
-          foreach ($file in 'neardesk.exe','USER-GUIDE.md','README.md','unins000.exe') {
+          foreach ($file in 'neardesk.exe','USER-GUIDE.md','README.md','README.zh-CN.md','unins000.exe') {
             if (!(Test-Path "$dir\$file" -PathType Leaf)) { throw "Missing $file" }
           }
           Assert-Amd64 "$dir\neardesk.exe"

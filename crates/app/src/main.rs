@@ -11,6 +11,7 @@ mod fonts;
 mod history;
 mod identity;
 mod input_map;
+mod language;
 mod latest_frame;
 mod permissions;
 mod render;
@@ -285,7 +286,7 @@ impl Desktop {
                             self.identity = identity::Identity::desktop().ok();
                         }
                         let Some(identity) = self.identity.clone() else {
-                            self.ui.notify("无法加载身份，请关闭其他实例并检查配置权限");
+                            self.ui.notify(language::Msg::LoadFailed);
                             return;
                         };
                         identity

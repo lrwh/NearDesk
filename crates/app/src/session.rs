@@ -1,3 +1,4 @@
+use crate::language::Msg;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -73,7 +74,7 @@ pub struct SessionTelemetry {
     pub decode_ms: f32,
     pub decoder: &'static str,
     pub decoder_fallback: bool,
-    pub decode_note: &'static str,
+    pub decode_note: Msg,
     pub decode_errors: u32,
     pub retries: u8,
     pub last_idr: Option<u64>,
@@ -128,13 +129,13 @@ impl Default for SessionTelemetry {
             kbps: 0.,
             encode_ms: 0.,
             decode_ms: 0.,
-            decoder: "等待首帧",
+            decoder: "",
             decoder_fallback: false,
-            decode_note: "等待关键帧",
+            decode_note: Msg::Keyframe,
             decode_errors: 0,
             retries: 0,
             last_idr: None,
-            first_decoder: "等待首帧",
+            first_decoder: "",
             #[cfg(test)]
             refinements: 0,
             #[cfg(test)]
@@ -1701,9 +1702,9 @@ fn decode_loop(
         let mut t = metrics.lock();
         t.first_decoder = decoder.backend();
         t.decode_note = if decoder.backend() == "OpenH264" {
-            "初始软件解码"
+            Msg::Software
         } else {
-            "初始 FFmpeg 解码"
+            Msg::Ffmpeg
         };
         (t.codec, t.pixel_format)
     };
@@ -1719,7 +1720,7 @@ fn decode_loop(
             decoder = next;
             current = profile;
             fallback = decoder.backend() == "OpenH264";
-            metrics.lock().decode_note = "收到 H.264/NV12 格式切换";
+            metrics.lock().decode_note = Msg::Format;
         }
         if profile != current || !order.accept(h.seq, h.is_keyframe) {
             if order.request(Instant::now()) {
@@ -1752,12 +1753,12 @@ fn decode_loop(
                 decoder = candidate;
                 recovered = Some(frame);
                 fallback = false;
-                metrics.lock().decode_note = "关键帧恢复成功";
+                metrics.lock().decode_note = Msg::Recovered;
             } else {
                 retry.schedule(Instant::now());
                 let mut t = metrics.lock();
                 t.decode_errors += 1;
-                t.decode_note = "恢复失败，继续软件解码";
+                t.decode_note = Msg::RecoveryFailed;
             }
         }
         let mut result = match recovered {
@@ -1770,9 +1771,9 @@ fn decode_loop(
                 let mut t = metrics.lock();
                 t.decode_errors += 1;
                 t.decode_note = if accelerated {
-                    "FFmpeg 解码失败或超时"
+                    Msg::FfmpegFailed
                 } else {
-                    "OpenH264 解码失败"
+                    Msg::SoftwareFailed
                 };
             }
             if accelerated {

@@ -2,11 +2,11 @@ use super::*;
 use crate::session::Quality;
 
 impl Quality {
-    fn label(self) -> &'static str {
+    fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Balanced => "流畅",
-            Self::Hd => "高清",
-            Self::Ultra => "原画超清",
+            Self::Balanced => lang.text(Msg::Smooth),
+            Self::Hd => lang.text(Msg::Hd),
+            Self::Ultra => lang.text(Msg::Ultra),
         }
     }
 }
@@ -36,22 +36,34 @@ impl Desktop {
         t: &SessionTelemetry,
         p: &Palette,
     ) {
+        let lang = self.ui.language;
         ui.ctx().set_cursor_icon(CursorIcon::Default);
         let w = ui.max_rect().width();
+        let backend = |name: &'static str| {
+            if name.is_empty() {
+                lang.text(Msg::First)
+            } else {
+                name
+            }
+        };
         let rtt = t
             .rtt_ms
             .map_or_else(|| "—".to_string(), |x| format!("{x:.1}"));
         let path = match t.path_kind {
             ConnectionPathKind::Direct => "P2P",
-            ConnectionPathKind::Relay => "Relay",
-            ConnectionPathKind::Unknown => "检测中",
+            ConnectionPathKind::Relay => lang.text(Msg::Relay),
+            ConnectionPathKind::Unknown => lang.text(Msg::Detecting),
         };
         let metrics = if self.view.size.0 == 0 {
-            "等待首帧".to_owned()
+            lang.text(Msg::First).to_owned()
         } else if w < 880. {
-            self.view.status()
+            self.view.status(lang)
         } else {
-            format!("{}  {path}  {rtt} ms  {:.0} FPS", self.view.status(), t.fps)
+            format!(
+                "{}  {path}  {rtt} ms  {:.0} FPS",
+                self.view.status(lang),
+                t.fps
+            )
         };
         ui.ctx().input(|i| {
             for event in &i.events {
@@ -78,25 +90,29 @@ impl Desktop {
                 pill(
                     ui,
                     rect(ui, 10., 8., 76., 26.),
-                    if t.control { "控制中" } else { "仅查看" },
+                    if t.control {
+                        lang.text(Msg::Control)
+                    } else {
+                        lang.text(Msg::View)
+                    },
                     p.accent,
                     p.tint,
                 );
                 if tool(
                     ui,
                     rect(ui, 94., 5., 32., 32.),
-                    "选择显示器",
+                    lang.text(Msg::Select),
                     Icon::Screen,
                     p.sub,
                 ) {
                     self.ui.panel.toggle(PanelKind::Displays);
                 }
                 let sync = if t.sync_epoch().is_some() {
-                    "剪贴板同步中，点击关闭"
+                    lang.text(Msg::SyncOn)
                 } else if t.clipboard {
-                    "同步暂停，点击关闭"
+                    lang.text(Msg::SyncPaused)
                 } else {
-                    "启用剪贴板同步"
+                    lang.text(Msg::SyncOff)
                 };
                 if tool(
                     ui,
@@ -108,7 +124,7 @@ impl Desktop {
                     self.toggle_clipboard()
                 }
                 let mapping = rect(ui, 170., 7., 96., 28.);
-                let a = hit(ui, mapping, "mapping").on_hover_text("切换 Cmd 与 Ctrl 映射");
+                let a = hit(ui, mapping, "mapping").on_hover_text(lang.text(Msg::ToggleMapping));
                 if t.mapping || a.hovered() {
                     fill(ui, mapping, 7., p.tint)
                 }
@@ -126,7 +142,7 @@ impl Desktop {
                 if tool(
                     ui,
                     rect(ui, 272., 5., 32., 32.),
-                    "刷新画面（请求关键帧）",
+                    lang.text(Msg::RefreshFrame),
                     Icon::Refresh,
                     p.sub,
                 ) {
@@ -134,10 +150,10 @@ impl Desktop {
                         .as_ref()
                         .unwrap()
                         .request_keyframe(KeyframeReason::Manual);
-                    self.ui.notify("已请求关键帧")
+                    self.ui.notify(Msg::Requested)
                 }
                 let quality = rect(ui, 310., 7., 92., 28.);
-                let a = hit(ui, quality, "quality").on_hover_text("切换画质与文字锐化");
+                let a = hit(ui, quality, "quality").on_hover_text(lang.text(Msg::ToggleQuality));
                 let open = self.ui.panel == PanelKind::Quality;
                 fill(
                     ui,
@@ -148,7 +164,7 @@ impl Desktop {
                 centered(
                     ui,
                     quality.shrink2(vec2(9., 0.)).translate(vec2(-7., 0.)),
-                    self.ui.quality.label(),
+                    self.ui.quality.label(lang),
                     13.,
                     p.accent,
                 );
@@ -169,7 +185,7 @@ impl Desktop {
                     (w - 546.).min(360.),
                     28.,
                 );
-                let a = hit(ui, stats, "stats").on_hover_text("展开或收起性能诊断");
+                let a = hit(ui, stats, "stats").on_hover_text(lang.text(Msg::ToggleStats));
                 fill(
                     ui,
                     stats,
@@ -193,7 +209,7 @@ impl Desktop {
                 if tool(
                     ui,
                     rect(ui, w - 128., 5., 32., 32.),
-                    "切换全屏",
+                    lang.text(Msg::Fullscreen),
                     Icon::Full,
                     p.sub,
                 ) {
@@ -213,8 +229,7 @@ impl Desktop {
                         RED
                     },
                 );
-                icon(ui, Icon::Exit, r.left_center() + vec2(17., 0.), 16., WHITE);
-                label(ui, w - 55., 21., "断开", 14., WHITE);
+                centered(ui, r, lang.text(Msg::End), 13., WHITE);
                 disconnect = a.clicked();
             });
         if disconnect {
@@ -236,7 +251,7 @@ impl Desktop {
         } else if self.ui.panel == PanelKind::Quality {
             Some(Rect::from_min_size(
                 ui.max_rect().min + vec2(210., 52.),
-                vec2(296., 380.),
+                vec2(296., 420.),
             ))
         } else if self.ui.panel == PanelKind::Displays {
             Some(Rect::from_min_size(
@@ -318,7 +333,7 @@ impl Desktop {
                             self.input.release(active);
                         }
                     } else {
-                        centered(ui, ui.max_rect(), "正在等待首帧…", 16., WHITE)
+                        centered(ui, ui.max_rect(), lang.text(Msg::WaitingVideo), 16., WHITE)
                     }
                 }
                 if let Some(r) = overlay {
@@ -326,11 +341,11 @@ impl Desktop {
                     fill(ui, r, 12., p.bg);
                     outline(ui, r, 12., p.line);
                     if self.ui.panel == PanelKind::Quality {
-                        title(ui, 17., 23., "远程画质", 16., p.text);
+                        title(ui, 17., 23., lang.text(Msg::Quality), 16., p.text);
                         if tool(
                             ui,
                             rect(ui, 255., 8., 30., 30.),
-                            "关闭画质",
+                            lang.text(Msg::CloseQuality),
                             Icon::Clear,
                             p.sub,
                         ) {
@@ -341,7 +356,7 @@ impl Desktop {
                             .enumerate()
                         {
                             let row = rect(ui, 10., 46. + i as f32 * 44., 276., 40.);
-                            let a = hit(ui, row, q.label());
+                            let a = hit(ui, row, q.label(lang));
                             let selected = self.ui.quality == q;
                             if selected || a.hovered() {
                                 fill(ui, row, 8., p.tint);
@@ -357,7 +372,7 @@ impl Desktop {
                                 ui,
                                 42.,
                                 y,
-                                q.label(),
+                                q.label(lang),
                                 14.,
                                 if selected { p.accent } else { p.text },
                             );
@@ -378,14 +393,14 @@ impl Desktop {
                             if a.clicked() && !selected {
                                 if active.set_quality(q) {
                                     self.ui.quality = q;
-                                    self.ui.notify("已请求切换画质");
+                                    self.ui.notify(Msg::QualityRequested);
                                 } else {
-                                    self.ui.notify("画质请求发送失败");
+                                    self.ui.notify(Msg::QualityFailed);
                                 }
                             }
                         }
                         fill(ui, rect(ui, 16., 183., 264., 1.), 0., p.line);
-                        label(ui, 17., 207., "文字锐化增强 (CAS)", 14., p.text);
+                        label(ui, 17., 207., lang.text(Msg::Sharpen), 14., p.text);
                         if switch(
                             ui,
                             rect(ui, 235., 195., 44., 24.),
@@ -395,13 +410,13 @@ impl Desktop {
                             self.ui.cas = !self.ui.cas;
                         }
                         fill(ui, rect(ui, 16., 229., 264., 1.), 0., p.line);
-                        label(ui, 17., 250., self.view.status(), 14., p.text);
+                        label(ui, 17., 250., self.view.status(lang), 14., p.text);
                         for (idx, (name, key)) in [
-                            ("适应窗口 F6", Key::F6),
-                            ("物理 1:1 F7", Key::F7),
+                            (lang.text(Msg::FitKey), Key::F6),
+                            (lang.text(Msg::PixelKey), Key::F7),
                             ("−  F8", Key::F8),
                             ("+  F9", Key::F9),
-                            ("拖动平移 F10", Key::F10),
+                            (lang.text(Msg::PanKey), Key::F10),
                         ]
                         .into_iter()
                         .enumerate()
@@ -444,19 +459,20 @@ impl Desktop {
                             17.,
                             361.,
                             if self.view.dragging {
-                                "平移中 · 再按 F10 退出"
+                                lang.text(Msg::Panning)
                             } else {
-                                "自定义缩放 10% – 400%"
+                                lang.text(Msg::ZoomRange)
                             },
                             12.,
                             p.sub,
                         );
+                        self.ui.language_picker(ui, p, 66., 378.);
                     } else if self.ui.panel == PanelKind::Diagnostics {
-                        title(ui, 17., 24., "性能诊断", 16., p.text);
+                        title(ui, 17., 24., lang.text(Msg::Diagnostics), 16., p.text);
                         if tool(
                             ui,
                             rect(ui, 295., 9., 30., 30.),
-                            "关闭诊断",
+                            lang.text(Msg::CloseStats),
                             Icon::Clear,
                             p.sub,
                         ) {
@@ -467,46 +483,32 @@ impl Desktop {
                                 "{} × {}    {}    {}",
                                 t.width, t.height, t.codec, t.pixel_format
                             ),
-                            format!(
-                                "TX {:.1} KiB     RX 视频 {:.1} KiB",
+                            lang.traffic(
                                 t.sent_bytes as f32 / 1024.,
-                                t.received_video as f32 / 1024.
+                                t.received_video as f32 / 1024.,
                             ),
-                            format!("接收码率 {:.0} kbps    RTT {rtt} ms", t.kbps),
-                            format!(
-                                "远端编码器未知 · {:.2} ms   解码 {:.2} ms",
-                                t.encode_ms, t.decode_ms
-                            ),
-                            format!(
-                                "渲染 {:.1} FPS    upload+submit {:.2} ms",
-                                self.render.fps, self.render.ms
-                            ),
-                            format!(
-                                "过期 stale {}     跳过 skipped {}",
-                                t.dropped_stale_frames, t.skipped
-                            ),
-                            format!(
-                                "本地解码  {}{}",
-                                t.decoder,
+                            lang.rate(t.kbps, &rtt),
+                            lang.timing(t.encode_ms, t.decode_ms),
+                            lang.render(self.render.fps, self.render.ms),
+                            lang.drops(t.dropped_stale_frames, t.skipped),
+                            lang.decoder(
+                                backend(t.decoder),
                                 if t.decoder_fallback {
-                                    "（已回退）"
+                                    lang.text(Msg::Fallback)
                                 } else {
                                     ""
-                                }
+                                },
                             ),
-                            format!("覆盖 overwritten {}", self.latest.overwritten_count()),
-                            format!("初始后端 {}", t.first_decoder),
-                            format!(
-                                "{} · 错误 {} · 重试 {}",
-                                t.decode_note, t.decode_errors, t.retries
-                            ),
+                            lang.overwritten(self.latest.overwritten_count()),
+                            lang.initial(backend(t.first_decoder)),
+                            lang.errors(lang.text(t.decode_note), t.decode_errors, t.retries),
                         ]
                         .iter()
                         .enumerate()
                         {
                             label(ui, 17., 57. + i as f32 * 26., line, 14., p.text);
                         }
-                        label(ui, 17., 332., "文字锐化增强 (CAS)", 14., p.text);
+                        label(ui, 17., 332., lang.text(Msg::Sharpen), 14., p.text);
                         if switch(ui, rect(ui, 274., 320., 44., 24.), "live_cas", self.ui.cas) {
                             self.ui.cas = !self.ui.cas;
                         }
@@ -514,14 +516,11 @@ impl Desktop {
                         let mut list = ui.new_child(UiBuilder::new().max_rect(r.shrink(12.)));
                         ScrollArea::vertical().show(&mut list, |ui| {
                             if t.displays.is_empty() {
-                                ui.label("正在获取显示器列表");
+                                ui.label(lang.text(Msg::Loading));
                             }
                             for (i, (id, _)) in t.displays.iter().enumerate() {
                                 if ui
-                                    .selectable_label(
-                                        t.selected == *id,
-                                        format!("显示器 {}", i + 1),
-                                    )
+                                    .selectable_label(t.selected == *id, lang.display(i + 1))
                                     .clicked()
                                 {
                                     if t.selected != *id || self.view.waiting.is_some() {

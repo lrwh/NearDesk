@@ -53,7 +53,6 @@ pub enum Icon {
     Clear,
     Check,
     Refresh,
-    Exit,
     Full,
     Trash,
     Network,
@@ -174,11 +173,6 @@ pub fn icon(ui: &Ui, kind: Icon, center: Pos2, size: f32, c: Color32) {
         Refresh => {
             arc(12., 12., 9., 6., 329.);
             path(&[(14, 8), (21, 8), (21, 1)])
-        }
-        Exit => {
-            path(&[(13, 3), (4, 3), (4, 21), (13, 21)]);
-            path(&[(9, 12), (22, 12)]);
-            path(&[(16, 6), (22, 12), (16, 18)])
         }
         Full => {
             for x in [3, 21] {

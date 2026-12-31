@@ -21,6 +21,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 [Files]
 Source: "..\..\target\release\neardesk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\docs\USER-GUIDE.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
