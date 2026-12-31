@@ -8,11 +8,11 @@ NearDesk 支持在 Windows、macOS 和 Linux 上共享屏幕或远程协助他�
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/lrwh/NearDesk/releases) 为两端下载相同版本，运行前用 `SHA256SUMS.txt` 核对文件哈希。以下文件名以 0.1.0 为例。
+从 [GitHub Releases](https://github.com/lrwh/NearDesk/releases) 为两端下载相同版本，运行前用 `SHA256SUMS.txt` 核对文件哈希。以下文件名以 0.1.1 为例。
 
-- **Ubuntu 24.04 及以上** — 在下载目录执行 `sudo apt install ./neardesk_0.1.0_amd64.deb`，运行 `neardesk`。中文缺字时安装 `fonts-noto-cjk`。X11 需要 XTEST。Wayland 需要 PipeWire 和兼容的桌面 Portal，需授权共享所选屏幕。部分合成器限制远程输入。
-- **macOS 14 及以上** — 打开 `NearDesk-0.1.0-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.0-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「隐私与安全性」授权屏幕录制和辅助功能，然后完全退出并重启应用。
-- **Windows x64** — 运行 `NearDesk-0.1.0-windows-x64-setup.exe`，默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。普通权限进程无法控制提权窗口或 UAC 安全桌面。
+- **Ubuntu 24.04 及以上** — 在下载目录执行 `sudo apt install ./neardesk_0.1.1_amd64.deb`，运行 `neardesk`。中文缺字时安装 `fonts-noto-cjk`。X11 需要 XTEST。Wayland 需要 PipeWire 和兼容的桌面 Portal，需授权共享所选屏幕。部分合成器限制远程输入。
+- **macOS 14 及以上** — 打开 `NearDesk-0.1.1-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.1-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「隐私与安全性」授权屏幕录制和辅助功能，然后完全退出并重启应用。
+- **Windows x64** — 运行 `NearDesk-0.1.1-windows-x64-setup.exe`，默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。普通权限进程无法控制提权窗口或 UAC 安全桌面。
 
 ## 发起协助
 

@@ -8,11 +8,11 @@ NearDesk lets you share a screen or help someone remotely on Windows, macOS and 
 
 ## Install
 
-Download matching versions for both devices from [GitHub Releases](https://github.com/lrwh/NearDesk/releases). Verify each file against `SHA256SUMS.txt` before running it. The filenames below use version 0.1.0 as an example.
+Download matching versions for both devices from [GitHub Releases](https://github.com/lrwh/NearDesk/releases). Verify each file against `SHA256SUMS.txt` before running it. The filenames below use version 0.1.1 as an example.
 
-- **Ubuntu 24.04+** — Run `sudo apt install ./neardesk_0.1.0_amd64.deb` in the download folder and launch `neardesk`. Install `fonts-noto-cjk` if Chinese characters are missing. X11 requires XTEST. Wayland needs PipeWire, a compatible desktop portal and permission to share the selected screen. Some compositors limit remote input.
-- **macOS 14+** — Open `NearDesk-0.1.0-macos-arm64.dmg` (Apple Silicon) or `NearDesk-0.1.0-macos-x86_64.dmg` (Intel). Drag NearDesk.app to Applications. The app is ad hoc signed and has no Apple notarization. If blocked, verify the source and hash before using `xattr -dr com.apple.quarantine /Applications/NearDesk.app`. Grant Screen Recording and Accessibility in Privacy & Security, then quit and reopen NearDesk.
-- **Windows x64** — Run `NearDesk-0.1.0-windows-x64-setup.exe`. The installer defaults to the current user without elevation and also offers all-user installation. The build is unsigned. If SmartScreen warns, use More info → Run anyway only after verifying the source and hash. Standard user processes cannot control elevated windows or the UAC secure desktop.
+- **Ubuntu 24.04+** — Run `sudo apt install ./neardesk_0.1.1_amd64.deb` in the download folder and launch `neardesk`. Install `fonts-noto-cjk` if Chinese characters are missing. X11 requires XTEST. Wayland needs PipeWire, a compatible desktop portal and permission to share the selected screen. Some compositors limit remote input.
+- **macOS 14+** — Open `NearDesk-0.1.1-macos-arm64.dmg` (Apple Silicon) or `NearDesk-0.1.1-macos-x86_64.dmg` (Intel). Drag NearDesk.app to Applications. The app is ad hoc signed and has no Apple notarization. If blocked, verify the source and hash before using `xattr -dr com.apple.quarantine /Applications/NearDesk.app`. Grant Screen Recording and Accessibility in Privacy & Security, then quit and reopen NearDesk.
+- **Windows x64** — Run `NearDesk-0.1.1-windows-x64-setup.exe`. The installer defaults to the current user without elevation and also offers all-user installation. The build is unsigned. If SmartScreen warns, use More info → Run anyway only after verifying the source and hash. Standard user processes cannot control elevated windows or the UAC secure desktop.
 
 ## Start a session
 

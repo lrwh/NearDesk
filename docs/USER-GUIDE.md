@@ -4,11 +4,11 @@
 
 ## 安装和授权
 
-从 [GitHub Releases](https://github.com/lrwh/NearDesk/releases) 下载对应平台的安装包和 `SHA256SUMS.txt`。安装前用 Linux 的 `sha256sum`、macOS 的 `shasum -a 256` 或 Windows PowerShell 的 `Get-FileHash -Algorithm SHA256` 加文件名计算哈希，与清单中同名文件逐字核对。不一致时请勿运行。以下以 0.1.0 为例。
+从 [GitHub Releases](https://github.com/lrwh/NearDesk/releases) 下载对应平台的安装包和 `SHA256SUMS.txt`。安装前用 Linux 的 `sha256sum`、macOS 的 `shasum -a 256` 或 Windows PowerShell 的 `Get-FileHash -Algorithm SHA256` 加文件名计算哈希，与清单中同名文件逐字核对。不一致时请勿运行。以下以 0.1.1 为例。
 
-- **Ubuntu 24.04 及以上** 在 deb 所在目录执行 `sudo apt install ./neardesk_0.1.0_amd64.deb`，中文缺字时安装 `fonts-noto-cjk`，再从应用菜单或终端运行 `neardesk`。X11 需可访问的 DISPLAY、XTEST 和可用图形驱动。Wayland 需桌面对应的 xdg-desktop-portal 后端、PipeWire、python3-dbus、python3-gi、gir1.2-gstreamer-1.0、gstreamer1.0-pipewire 和 gstreamer1.0-plugins-base。接受连接后还要在系统对话框选择屏幕并授权。仅授权录屏时无法控制，取消或撤销将中止采集。只支持 EIS 的合成器可能无法注入。用 `systemctl --user status xdg-desktop-portal pipewire`、`gst-inspect-1.0 pipewiresrc` 排查。
-- **macOS 14 及以上** 双击对应芯片的 `NearDesk-0.1.0-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.0-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「系统设置 → 隐私与安全性」为应用允许「屏幕与系统音频录制」和「辅助功能」，首页在权限不足时会显示两项检查结果。点击「打开录屏设置」和「打开辅助功能设置」会触发系统权限登记并打开对应设置页，开启开关后再点「重新检测」。录屏授权后请完全退出应用并重新打开。重装后仍显示未授权时，先点减号移除旧条目，再回到应用点击对应入口重新登记当前的 NearDesk.app。Sequoia 及更新版本如提示再次授权，按需确认。重打包或签名变更后检查系统权限列表，必要时移除旧条目并重新添加。可从终端启动 Contents/MacOS/neardesk 传参。
-- **Windows x64** 双击 `NearDesk-0.1.0-windows-x64-setup.exe` 按向导安装。默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。在开始菜单启动，可选创建桌面快捷方式。卸载时在「应用和功能」中选择 NearDesk。按需允许受信网络上的防火墙访问。检查系统截图权限、显卡驱动和 WGC 支持。普通权限进程无法控制更高权限窗口或 UAC 安全桌面。仅使用来源可信的构建。
+- **Ubuntu 24.04 及以上** 在 deb 所在目录执行 `sudo apt install ./neardesk_0.1.1_amd64.deb`，中文缺字时安装 `fonts-noto-cjk`，再从应用菜单或终端运行 `neardesk`。X11 需可访问的 DISPLAY、XTEST 和可用图形驱动。Wayland 需桌面对应的 xdg-desktop-portal 后端、PipeWire、python3-dbus、python3-gi、gir1.2-gstreamer-1.0、gstreamer1.0-pipewire 和 gstreamer1.0-plugins-base。接受连接后还要在系统对话框选择屏幕并授权。仅授权录屏时无法控制，取消或撤销将中止采集。只支持 EIS 的合成器可能无法注入。用 `systemctl --user status xdg-desktop-portal pipewire`、`gst-inspect-1.0 pipewiresrc` 排查。
+- **macOS 14 及以上** 双击对应芯片的 `NearDesk-0.1.1-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.1-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「系统设置 → 隐私与安全性」为应用允许「屏幕与系统音频录制」和「辅助功能」，首页在权限不足时会显示两项检查结果。点击「打开录屏设置」和「打开辅助功能设置」会触发系统权限登记并打开对应设置页，开启开关后再点「重新检测」。录屏授权后请完全退出应用并重新打开。重装后仍显示未授权时，先点减号移除旧条目，再回到应用点击对应入口重新登记当前的 NearDesk.app。Sequoia 及更新版本如提示再次授权，按需确认。重打包或签名变更后检查系统权限列表，必要时移除旧条目并重新添加。可从终端启动 Contents/MacOS/neardesk 传参。
+- **Windows x64** 双击 `NearDesk-0.1.1-windows-x64-setup.exe` 按向导安装。默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。在开始菜单启动，可选创建桌面快捷方式。卸载时在「应用和功能」中选择 NearDesk。按需允许受信网络上的防火墙访问。检查系统截图权限、显卡驱动和 WGC 支持。普通权限进程无法控制更高权限窗口或 UAC 安全桌面。仅使用来源可信的构建。
 
 ## 从连接到结束
 
