@@ -68,7 +68,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm desktop-file-utils libx11-dev libxcb1-dev libxtst-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev
+          sudo apt-get install -y nasm desktop-file-utils libx11-dev libxcb1-dev libxtst-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev
           nasm -v
           ./packaging/linux/package-deb.sh
           dpkg-deb --info "$PACKAGE"

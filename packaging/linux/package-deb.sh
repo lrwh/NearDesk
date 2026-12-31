@@ -25,7 +25,7 @@ Section: net
 Priority: optional
 Architecture: $arch
 Maintainer: NearDesk <maintainer@example.invalid>
-Depends: libc6 (>= 2.39), libstdc++6, libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libwayland-client0, libvulkan1, libegl1
+Depends: libdbus-1-3, libc6 (>= 2.39), libstdc++6, libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libwayland-client0, libvulkan1, libegl1
 Recommends: mesa-vulkan-drivers, wl-clipboard, xdg-desktop-portal, pipewire, python3-dbus, python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base
 Suggests: ffmpeg, vainfo, mesa-va-drivers
 Description: Interactive desktop assistance with per-connection consent

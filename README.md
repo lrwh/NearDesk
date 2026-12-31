@@ -20,7 +20,7 @@
 
 ### 1. 编译与运行测试
 
-使用 Rust 1.93、C/C++ 编译器和 pkg-config。Ubuntu 还需 libxkbcommon-dev，详见联调手册。
+使用 Rust 1.93、C/C++ 编译器和 pkg-config。Ubuntu 还需 libxkbcommon-dev 和 libdbus-1-dev，详见联调手册。
 ```bash
 cargo build --workspace
 cargo test --workspace
@@ -55,7 +55,9 @@ cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --w
 
 桌面默认使用官方中继，传入 `--no-relay` 可限制为直连。基准默认仅直连，指定 `--relay-url` 时强制经过中继。详见[中继健康检查与 TLS 配置](deploy/iroh-relay/README.md)。
 
-**每次接入需被控端确认，30 秒超时拒绝。** 只向可信对象共享。关闭共享会停止监听，重新开启时沿用本机身份和连接码。要撤销旧码，请点击「复制连接码」旁的刷新按钮，当前连接也会断开。网络、中继或端口变化后请重新复制连接码。请勿将 Ticket 写入日志或截图，主控端优先在 GUI 粘贴，命令行参数可能出现在历史记录中。
+**每次接入需被控端确认，30 秒超时拒绝。** 只向可信对象共享。关闭共享会停止监听，重新开启时沿用本机身份和令牌。地址更新可能改变连接码，仍可到达本机的旧码依然有效。要撤销所有旧码，请点击「刷新并作废旧码」，当前连接也会断开。网络、中继或端口变化后请重新复制连接码。请勿将 Ticket 写入日志或截图，主控端请在窗口粘贴或用 `--ticket-stdin` 从管道读取。
+
+「最近连接」可直接连接，按设备选择「记住」后可跨重启使用系统凭据库。详见[更新、忘记与授权](docs/USER-GUIDE.md#最近连接)。
 
 ## 连接授权与打包
 
@@ -71,7 +73,7 @@ cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --w
 
 ## 画质和性能
 
-- 默认「流畅」档上限为 1920×1200、6000 kbps。双方支持时可在顶栏实时切档，缩放时默认开启 CAS 文字锐化。
+- 默认「流畅」档上限为 1920×1200、6000 kbps。双方支持时可在顶栏实时切档，画质菜单支持适应窗口、物理像素 1:1、自定义缩放与平移，默认开启 CAS 文字锐化。
 - 顶部状态栏可切换显示器，查看接收帧率、渲染提交帧率、码率、丢帧及覆盖数。
 - OpenH264 默认启用四线程流畅模式。可用 `NEARDESK_OPENH264=screen` 切换编码策略，用 `NEARDESK_THREADS=2` 调节线程数。无变化时停止发送视频，输入或变化会恢复发送。
 - 硬件编解码与 Wayland 分别由 `hwcodec` 和 `wayland-pipewire` 启用。参阅 [硬件编解码与 Wayland 配置](docs/M2-VALIDATION.md) 了解运行时依赖、硬件探测和持久 FFmpeg 的冷启动与稳态性能。
