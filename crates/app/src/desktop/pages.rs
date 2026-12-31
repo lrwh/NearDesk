@@ -2,18 +2,13 @@ use super::*;
 
 impl Desktop {
     pub(super) fn settings(&mut self, ui: &mut Ui, p: &Palette) {
+        let lang = self.ui.language;
         let w = ui.max_rect().width();
-        title(ui, 0., 16., "高级设置", 22., p.text);
-        label(
-            ui,
-            0.,
-            51.,
-            "网络与画质在下次连接生效，文字锐化即时生效",
-            13.,
-            p.sub,
-        );
+        title(ui, 0., 16., lang.text(Msg::Settings), 22., p.text);
+        self.ui.language_picker(ui, p, w - 164., 0.);
+        label(ui, 0., 51., lang.text(Msg::SettingsHint), 13., p.sub);
         fill(ui, rect(ui, 0., 68., w, 126.), 12., p.card);
-        label(ui, 18., 90., "自定义中继地址", 15., p.text);
+        label(ui, 18., 90., lang.text(Msg::RelayUrl), 15., p.text);
         let r = rect(ui, 18., 110., w - 36., 44.);
         fill(ui, r, 10., p.bg);
         let mut field = ui.new_child(UiBuilder::new().max_rect(r));
@@ -24,12 +19,12 @@ impl Desktop {
             r.shrink2(vec2(10., 3.)),
             TextEdit::singleline(self.opts.relay_url.get_or_insert_default())
                 .font(FontId::proportional(14.))
-                .hint_text("Relay URL · 留空自动选择公共中继")
+                .hint_text(lang.text(Msg::RelayHint))
                 .frame(Frame::NONE)
                 .vertical_align(Align::Center),
         );
         outline(ui, r, 10., if a.has_focus() { BLUE } else { p.edge });
-        label(ui, 18., 174., "仅直连（不使用中继）", 14., p.text);
+        label(ui, 18., 174., lang.text(Msg::NoRelay), 14., p.text);
         if switch(
             ui,
             rect(ui, w - 63., 162., 44., 24.),
@@ -38,11 +33,11 @@ impl Desktop {
         ) {
             self.opts.no_relay = !self.opts.no_relay
         }
-        label(ui, 0., 222., "默认映射策略", 15., p.text);
+        label(ui, 0., 222., lang.text(Msg::Mapping), 15., p.text);
         for (i, (name, mode)) in [
-            ("跨系统自动", None),
-            ("始终交换", Some(true)),
-            ("关闭", Some(false)),
+            (lang.text(Msg::Cross), None),
+            (lang.text(Msg::Always), Some(true)),
+            (lang.text(Msg::Never), Some(false)),
         ]
         .into_iter()
         .enumerate()
@@ -66,11 +61,11 @@ impl Desktop {
             }
         }
         label(ui, 0., 242., "Cmd ↔ Ctrl", 12., p.sub);
-        label(ui, 0., 263., "深色模式", 15., p.text);
+        label(ui, 0., 263., lang.text(Msg::Dark), 15., p.text);
         if switch(ui, rect(ui, w - 44., 251., 44., 24.), "dark", self.ui.dark) {
             self.ui.theme(ui)
         }
-        label(ui, 0., 298., "控制时隐藏本地光标", 15., p.text);
+        label(ui, 0., 298., lang.text(Msg::Cursor), 15., p.text);
         if switch(
             ui,
             rect(ui, w - 44., 286., 44., 24.),
@@ -79,16 +74,16 @@ impl Desktop {
         ) {
             self.ui.hide_cursor = !self.ui.hide_cursor;
         }
-        label(ui, 0., 333., "文字锐化增强 (CAS)", 15., p.text);
+        label(ui, 0., 333., lang.text(Msg::Sharpen), 15., p.text);
         if switch(ui, rect(ui, w - 44., 321., 44., 24.), "cas", self.ui.cas) {
             self.ui.cas = !self.ui.cas;
         }
-        label(ui, 0., 378., "远程画质", 15., p.text);
+        label(ui, 0., 378., lang.text(Msg::Quality), 15., p.text);
         use crate::session::Quality;
         for (i, (text, preset)) in [
-            ("流畅 · 推荐", Quality::Balanced),
-            ("高清", Quality::Hd),
-            ("原画超清", Quality::Ultra),
+            (lang.text(Msg::Recommended), Quality::Balanced),
+            (lang.text(Msg::Hd), Quality::Hd),
+            (lang.text(Msg::Ultra), Quality::Ultra),
         ]
         .into_iter()
         .enumerate()
@@ -124,7 +119,7 @@ impl Desktop {
         let r = rect(ui, 0., 410., w, 42.);
         let a = hit(ui, r, "advanced");
         fill(ui, r, 9., if a.hovered() { p.tint } else { p.card });
-        label(ui, 14., 431., "进阶选项 · 共享画质与调试", 14., p.text);
+        label(ui, 14., 431., lang.text(Msg::Advanced), 14., p.text);
         icon(
             ui,
             if self.ui.advanced {
@@ -140,14 +135,14 @@ impl Desktop {
             self.ui.advanced = !self.ui.advanced
         }
         if self.ui.advanced {
-            label(ui, 0., 476., "帧率上限", 14., p.text);
+            label(ui, 0., 476., lang.text(Msg::Fps), 14., p.text);
             ui.put(
                 rect(ui, 75., 462., 100., 28.),
                 DragValue::new(&mut self.opts.fps)
                     .range(1..=60)
                     .suffix(" FPS"),
             );
-            label(ui, w / 2., 476., "共享码率", 14., p.text);
+            label(ui, w / 2., 476., lang.text(Msg::Rate), 14., p.text);
             let mut kbps = self.opts.bitrate_kbps.unwrap_or(0);
             if ui
                 .put(
@@ -157,7 +152,7 @@ impl Desktop {
                         .speed(50.)
                         .custom_formatter(|v, _| {
                             if v == 0. {
-                                "自动".into()
+                                lang.text(Msg::Auto).into()
                             } else {
                                 format!("{v:.0} kbps")
                             }
@@ -167,13 +162,7 @@ impl Desktop {
             {
                 self.opts.bitrate_kbps = (kbps > 0).then_some(kbps.max(250));
             }
-            if check(
-                ui,
-                513.,
-                "使用合成测试画面（禁用真实输入）",
-                self.opts.synthetic,
-                p,
-            ) {
+            if check(ui, 513., lang.text(Msg::Synthetic), self.opts.synthetic, p) {
                 self.opts.synthetic = !self.opts.synthetic
             }
         }
@@ -184,7 +173,7 @@ impl Desktop {
             .as_ref()
             .is_none_or(crate::session::ActiveSession::can_suspend)
         {
-            self.ui.notify("请先结束当前连接或处理接入请求");
+            self.ui.notify(Msg::EndFirst);
             return;
         }
         self.opts.ticket = raw;
@@ -192,7 +181,7 @@ impl Desktop {
     }
     pub(super) fn history_action(&mut self, i: usize, action: Action, ctx: &Context) {
         if self.ui.job.is_some() {
-            self.ui.notify("正在访问系统凭据库，请稍候");
+            self.ui.notify(Msg::VaultBusy);
             return;
         }
         let e = &mut self.ui.history.entries[i];
@@ -202,7 +191,7 @@ impl Desktop {
                 return;
             }
             if !e.saved {
-                self.ui.notify("请先复制对方的新码，点击粘贴更新");
+                self.ui.notify(Msg::UpdateFirst);
                 return;
             }
         }
@@ -225,7 +214,7 @@ impl Desktop {
             self.ui.history.entries.remove(i);
         }
         if self.ui.history.save().is_err() {
-            self.ui.notify("记录保存失败");
+            self.ui.notify(Msg::SaveFailed);
         }
     }
     pub(super) fn poll_job(&mut self, ctx: &Context) {
@@ -259,33 +248,34 @@ impl Desktop {
             (Action::Store, Ok(_)) => {
                 self.ui.history.entries[i].saved = true;
                 if self.ui.history.save().is_err() {
-                    self.ui.notify("系统已记住，记录保存失败，请重试或忘记");
+                    self.ui.notify(Msg::Partial);
                 } else {
-                    self.ui.notify("已保存到系统凭据库");
+                    self.ui.notify(Msg::Saved);
                 }
             }
             (action, Ok(_)) => self.clear_recent(i, action),
-            (Action::Connect, Err(_)) => self.ui.notify("无法读取凭据，请复制新码并粘贴更新"),
-            (Action::Store, Err(_)) => self.ui.notify("系统保存失败，新码仅保留在内存中"),
-            (_, Err(_)) => self.ui.notify("无法删除系统凭据，已保留记录，请解锁后重试"),
+            (Action::Connect, Err(_)) => self.ui.notify(Msg::ReadFailed),
+            (Action::Store, Err(_)) => self.ui.notify(Msg::StoreFailed),
+            (_, Err(_)) => self.ui.notify(Msg::RemoveFailed),
         }
     }
     pub(super) fn history(&mut self, ui: &mut Ui, p: &Palette) {
-        title(ui, 0., 16., "最近连接", 22., p.text);
+        let lang = self.ui.language;
+        title(ui, 0., 16., lang.text(Msg::History), 22., p.text);
         label(
             ui,
             0.,
             51.,
             if self.ui.job.is_some() {
-                "正在访问系统凭据库…"
+                lang.text(Msg::Reading)
             } else {
-                "默认仅本次运行可用。记住后由系统凭据库保存，每次仍需对方确认。"
+                lang.text(Msg::HistoryHint)
             },
             13.,
             p.sub,
         );
         if self.ui.history.entries.is_empty() {
-            centered(ui, ui.max_rect(), "暂无连接记录", 16., p.sub);
+            centered(ui, ui.max_rect(), lang.text(Msg::Empty), 16., p.sub);
             return;
         }
         let bounds = ui.max_rect();
@@ -304,7 +294,7 @@ impl Desktop {
                 let edit = ui.put(
                     rect(ui, 14., 10., w - 244., 30.),
                     TextEdit::singleline(&mut e.alias)
-                        .hint_text("添加设备备注")
+                        .hint_text(lang.text(Msg::Alias))
                         .char_limit(36)
                         .font(FontId::proportional(15.)),
                 );
@@ -313,32 +303,36 @@ impl Desktop {
                     ui,
                     16.,
                     59.,
-                    format!(
-                        "节点 {} · {}",
-                        e.fingerprint,
+                    lang.node(
+                        &e.fingerprint,
                         if e.saved {
-                            "已记住"
+                            lang.text(Msg::Remembered)
                         } else if e.ticket.is_some() {
-                            "仅本次"
+                            lang.text(Msg::Temporary)
                         } else {
-                            "需更新"
-                        }
+                            lang.text(Msg::UpdateNeeded)
+                        },
                     ),
                     13.,
                     p.sub,
                 );
                 label(ui, 16., 84., &e.timestamp, 12., p.sub);
-                if button(ui, rect(ui, w - 219., 12., 94., 32.), "连接", BLUE) {
+                if button(
+                    ui,
+                    rect(ui, w - 219., 12., 94., 32.),
+                    lang.text(Msg::Connect),
+                    BLUE,
+                ) {
                     request = Some((i, Action::Connect));
                 }
                 let update_rect = rect(ui, w - 114., 12., 102., 32.);
                 if hit(ui, update_rect, "update")
-                    .on_hover_text("从剪贴板读取同一设备的新码并连接")
+                    .on_hover_text(lang.text(Msg::UpdateHint))
                     .clicked()
                 {
                     update = Some(i);
                 }
-                centered(ui, update_rect, "粘贴更新并连", 13., p.accent);
+                centered(ui, update_rect, lang.text(Msg::Update), 13., p.accent);
                 if e.saved || e.ticket.is_some() {
                     let b = rect(ui, w - 219., 57., 94., 32.);
                     if hit(ui, b, "store").clicked() {
@@ -351,12 +345,22 @@ impl Desktop {
                             },
                         ));
                     }
-                    centered(ui, b, if e.saved { "忘记" } else { "记住" }, 14., p.accent);
+                    centered(
+                        ui,
+                        b,
+                        if e.saved {
+                            lang.text(Msg::Forget)
+                        } else {
+                            lang.text(Msg::Remember)
+                        },
+                        14.,
+                        p.accent,
+                    );
                 }
                 if tool(
                     ui,
                     rect(ui, w - 78., 57., 32., 32.),
-                    "删除记录和凭据",
+                    lang.text(Msg::Delete),
                     Icon::Trash,
                     RED,
                 ) {
@@ -365,7 +369,7 @@ impl Desktop {
             }
         });
         if dirty && self.ui.history.save().is_err() {
-            self.ui.notify("保存失败，请检查权限或移除备注中的连接码");
+            self.ui.notify(Msg::NoteFailed);
         }
         if let Some((i, action)) = request {
             self.history_action(i, action, ui.ctx());
@@ -377,7 +381,7 @@ impl Desktop {
                 Ok(raw) if self.ui.history.entries[i].matches(raw.trim()) => {
                     self.recent_dial(raw, ui.ctx())
                 }
-                _ => self.ui.notify("连接码无效或设备不匹配，请重新复制"),
+                _ => self.ui.notify(Msg::Mismatch),
             }
         }
     }

@@ -140,7 +140,7 @@ Get-FileHash -Algorithm SHA256 target/dist/NearDesk-*-windows-x64-setup.exe
 dumpbin /headers target/release/neardesk.exe
 ```
 
-确认机器类型为 8664 (x64)，子系统为 Windows GUI。双击 `NearDesk-0.1.0-windows-x64-setup.exe` 按向导安装。默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。在干净的目标机检查开始菜单、可选桌面快捷方式和安装目录中的 neardesk.exe、README.md、USER-GUIDE.md、unins000.exe。用 PowerShell 执行 `./neardesk.exe --help | Out-Host`，确认有帮助文本并检查退出码。通过「应用和功能」卸载并确认安装目录已清除。
+确认机器类型为 8664 (x64)，子系统为 Windows GUI。双击 `NearDesk-0.1.0-windows-x64-setup.exe` 按向导安装。默认仅为当前用户安装，无需提权，也可选择所有用户。程序未签名，若 SmartScreen 提示未知发布者，仅在确认来源可信且哈希一致后选择「更多信息 → 仍要运行」。在干净的目标机检查开始菜单、可选桌面快捷方式和安装目录中的 neardesk.exe、README.md、README.zh-CN.md、USER-GUIDE.md、unins000.exe。用 PowerShell 执行 `./neardesk.exe --help | Out-Host`，确认有帮助文本并检查退出码。通过「应用和功能」卸载并确认安装目录已清除。
 
 ## 6. 自动验证与发布
 

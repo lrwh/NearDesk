@@ -51,7 +51,7 @@ fn probe(data: &[u8], preferred: u32) -> Option<u32> {
         let Ok(face) = ttf_parser::Face::parse(data, i) else {
             continue;
         };
-        if !"远程控制连接码剪贴板"
+        if !"简体中文远程控制连接码剪贴板"
             .chars()
             .all(|c| face.glyph_index(c).is_some())
         {

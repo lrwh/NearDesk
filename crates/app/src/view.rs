@@ -1,4 +1,5 @@
 //! One physical-pixel transform for the GPU crop and remote input.
+use crate::language::{Language, Msg};
 use eframe::egui::{self, Key, Rect, Vec2, vec2};
 
 #[derive(Default)]
@@ -75,15 +76,15 @@ impl View {
         let min = ((area.center() + self.pan - size * 0.5).to_vec2() * ppp).round() / ppp;
         Rect::from_min_size(min.to_pos2(), size)
     }
-    pub fn status(&self) -> String {
+    pub fn status(&self, lang: Language) -> String {
         let mode = if self.dragging {
-            "平移"
+            lang.text(Msg::Pan)
         } else if self.zoom.is_none() {
-            "适应"
+            lang.text(Msg::Fit)
         } else if self.zoom == Some(1.) {
             "1:1"
         } else {
-            "缩放"
+            lang.text(Msg::Zoom)
         };
         format!(
             "{}×{}  {mode} {:.0}%",

@@ -3,11 +3,12 @@ use crate::permissions::{Pane, Permissions};
 
 impl Desktop {
     pub(super) fn home(&mut self, ui: &mut Ui, t: &SessionTelemetry, p: &Palette) {
+        let lang = self.ui.language;
         let w = ui.max_rect().width();
         let h = ui.max_rect().height();
         let sharing = self.session.is_some() && self.ui.host;
         let live = sharing && t.state == Status::Connected;
-        title(ui, 0., 16., "允许控制本设备", 20., p.text);
+        title(ui, 0., 16., lang.text(Msg::Share), 20., p.text);
         if switch(ui, rect(ui, 160., 4., 44., 24.), "share", sharing) {
             if sharing {
                 self.stop(ui.ctx())
@@ -16,17 +17,17 @@ impl Desktop {
             }
         }
         let status = if !sharing {
-            "未开启共享"
+            lang.text(Msg::Inactive)
         } else if live {
             if t.control {
-                "正在被远程控制"
+                lang.text(Msg::Controlled)
             } else {
-                "仅查看共享中"
+                lang.text(Msg::Viewing)
             }
         } else if t.ticket.is_none() {
-            "正在生成连接码"
+            lang.text(Msg::Generating)
         } else {
-            "等待连接 · 接入需手动确认"
+            lang.text(Msg::Listening)
         };
         let sw = if sharing { 168. } else { 94. };
         pill(
@@ -40,8 +41,15 @@ impl Desktop {
         let split = (w * 0.60).round();
         fill(ui, rect(ui, 0., 50., w, ch), 12., p.card);
         fill(ui, rect(ui, split, 70., 1., ch - 40.), 0., p.edge);
-        label(ui, 20., 79., "本机连接码", 13., p.sub);
-        label(ui, split + 20., 79., "本机节点指纹 (NodeId)", 13., p.sub);
+        label(ui, 20., 79., lang.text(Msg::Code), 13., p.sub);
+        label(
+            ui,
+            split + 20.,
+            79.,
+            lang.text(Msg::Fingerprint),
+            13.,
+            p.sub,
+        );
         let y = 50. + ch * 0.54;
         mono(
             ui,
@@ -52,15 +60,21 @@ impl Desktop {
             } else {
                 self.identity
                     .as_ref()
-                    .map_or("身份不可用", |id| id.fingerprint.as_str())
+                    .map_or(lang.text(Msg::Unavailable), |id| id.fingerprint.as_str())
             },
             17.,
             p.text,
         );
-        label(ui, split + 20., ch + 26., "仅发给信任的人", 12., p.sub);
+        label(
+            ui,
+            split + 20.,
+            ch + 26.,
+            lang.text(Msg::Trusted),
+            12.,
+            p.sub,
+        );
         let revoke = rect(ui, split - 121., 65., 112., 28.);
-        let action = hit(ui, revoke, "revoke")
-            .on_hover_text("撤销所有旧码并断开当前共享，地址自动更新不会撤销旧码");
+        let action = hit(ui, revoke, "revoke").on_hover_text(lang.text(Msg::RevokeHint));
         if action.hovered() {
             fill(ui, revoke, 6., p.tint);
         }
@@ -68,9 +82,9 @@ impl Desktop {
             ui,
             revoke,
             if live {
-                "断开并作废旧码"
+                lang.text(Msg::EndRevoke)
             } else {
-                "刷新并作废旧码"
+                lang.text(Msg::Refresh)
             },
             13.,
             p.accent,
@@ -80,7 +94,7 @@ impl Desktop {
             return;
         }
         if sharing && let Some(ticket) = &t.ticket {
-            label(ui, 135., ch + 26., "地址更新不撤销旧码", 12., p.sub);
+            label(ui, 135., ch + 26., lang.text(Msg::Address), 12., p.sub);
             let copied = self
                 .ui
                 .copied
@@ -93,7 +107,7 @@ impl Desktop {
                 if tool(
                     ui,
                     rect(ui, split - 54., y - 16., 32., 32.),
-                    "查看完整连接码",
+                    lang.text(Msg::Reveal),
                     Icon::Eye,
                     p.sub,
                 ) {
@@ -117,9 +131,9 @@ impl Desktop {
                     41.,
                     ch + 26.,
                     if copied {
-                        "已复制"
+                        lang.text(Msg::Copied)
                     } else {
-                        "复制连接码"
+                        lang.text(Msg::Copy)
                     },
                     13.,
                     c,
@@ -132,13 +146,13 @@ impl Desktop {
                         self.ui.copied = Some(Instant::now());
                         if t.relay_enabled && !t.relay_ready {
                             self.ui.notify(if t.relay_only {
-                                "已复制（仅中继模式，请等待中继连接后再使用）"
+                                Msg::RelayOnlyCopied
                             } else {
-                                "已复制（暂未连上中继，仅限同局域网，跨 4G 请稍候或配置自定义中继）"
+                                Msg::LanCopied
                             });
                         }
                     } else {
-                        self.ui.notify("无法写入系统剪贴板")
+                        self.ui.notify(Msg::WriteFailed)
                     }
                 }
                 if self.ui.reveal && t.pending.is_none() {
@@ -146,14 +160,14 @@ impl Desktop {
                         .frame(Frame::NONE.fill(p.bg).inner_margin(22).corner_radius(14.))
                         .show(ui.ctx(), |ui| {
                             ui.set_width(430.);
-                            ui.heading("私有连接码");
+                            ui.heading(lang.text(Msg::Private));
                             ui.add_space(10.);
                             ScrollArea::vertical().max_height(260.).show(ui, |ui| {
                                 ui.add(Label::new(RichText::new(ticket).monospace()).wrap());
                             });
                             ui.add_space(14.);
                             let (_, r) = ui.allocate_space(vec2(430., 34.));
-                            if tool(ui, r, "隐藏完整连接码", Icon::Hide, p.accent)
+                            if tool(ui, r, lang.text(Msg::Hide), Icon::Hide, p.accent)
                                 || ui.ctx().input(|i| i.key_pressed(Key::Escape))
                             {
                                 self.ui.reveal = false
@@ -161,7 +175,7 @@ impl Desktop {
                         });
                 }
             } else {
-                label(ui, 20., ch + 26., "刷新将断开连接", 12., p.sub);
+                label(ui, 20., ch + 26., lang.text(Msg::RefreshEnds), 12., p.sub);
             }
         } else {
             label(
@@ -169,9 +183,9 @@ impl Desktop {
                 20.,
                 y + 4.,
                 if sharing {
-                    "正在初始化网络…"
+                    lang.text(Msg::Initializing)
                 } else {
-                    "打开上方开关即可开始监听"
+                    lang.text(Msg::StartHint)
                 },
                 if w < 550. { 14. } else { 15. },
                 p.text,
@@ -182,25 +196,19 @@ impl Desktop {
                 ui,
                 20.,
                 ch + 26.,
-                "地址可能更新，刷新才会作废旧码",
+                lang.text(Msg::RevokeHintShort),
                 12.,
                 p.sub,
             );
         }
-        if check(
-            ui,
-            ch + 76.,
-            "允许双向同步新剪贴板文本 (1 MiB)",
-            self.ui.clipboard,
-            p,
-        ) {
+        if check(ui, ch + 76., lang.text(Msg::Sync), self.ui.clipboard, p) {
             self.toggle_clipboard()
         }
         if sharing {
             let (label_text, color) = if !t.relay_enabled {
-                ("仅直连 · 局域网模式", p.sub)
+                (lang.text(Msg::DirectLan), p.sub)
             } else if t.relay_ready {
-                ("已连中继 · 支持跨公网/4G", p.ok)
+                (lang.text(Msg::RelayReady), p.ok)
             } else {
                 let amber = if self.ui.dark {
                     Color32::from_rgb(255, 201, 75)
@@ -209,9 +217,9 @@ impl Desktop {
                 };
                 (
                     if t.relay_only {
-                        "等待中继 · 暂不可连接"
+                        lang.text(Msg::RelayWaiting)
                     } else {
-                        "等待中继 · 当前仅限局域网"
+                        lang.text(Msg::LanOnly)
                     },
                     amber,
                 )
@@ -227,41 +235,34 @@ impl Desktop {
         let bottom = h - 70.;
         let lower = ((ch + 110. + bottom - 145.) * 0.5).round().max(ch + 116.);
         fill(ui, rect(ui, 0., lower - 24., w, 1.), 0., p.line);
-        title(ui, 0., lower + 12., "远程控制设备", 20., p.text);
+        title(ui, 0., lower + 12., lang.text(Msg::Assist), 20., p.text);
         let (mode, ready) = if self.opts.no_relay {
-            ("仅直连", "仅直连模式")
+            (lang.text(Msg::Direct), lang.text(Msg::DirectMode))
         } else if self
             .opts
             .relay_url
             .as_ref()
             .is_some_and(|s| !s.trim().is_empty())
         {
-            ("自定义中继", "已配置自定义中继")
+            (lang.text(Msg::Custom), lang.text(Msg::CustomReady))
         } else {
-            ("自动选择", "已准备好连接")
+            (lang.text(Msg::Automatic), lang.text(Msg::Ready))
         };
         icon(
             ui,
             Icon::Shield,
-            rect(ui, w - 209., lower + 2., 20., 20.).center(),
+            rect(ui, w - 272., lower + 2., 20., 20.).center(),
             18.,
             p.ok,
         );
-        label(
-            ui,
-            w - 185.,
-            lower + 12.,
-            format!("{ready} · 端到端加密"),
-            13.,
-            p.ok,
-        );
+        label(ui, w - 248., lower + 12., lang.security(ready), 13., p.ok);
         let iy = lower + 46.;
         let r = rect(ui, 0., iy, w - 140., 44.);
         let edit = ui.put(
             r.shrink2(vec2(12., 3.)).with_max_x(r.right() - 72.),
             TextEdit::singleline(&mut self.opts.ticket)
                 .password(true)
-                .hint_text("粘贴对方发来的 NearDesk 连接码 (ra3:...)")
+                .hint_text(lang.text(Msg::PasteHint))
                 .font(FontId::proportional(14.))
                 .vertical_align(Align::Center)
                 .frame(Frame::NONE),
@@ -270,20 +271,20 @@ impl Desktop {
         if tool(
             ui,
             rect(ui, w - 180., iy + 5., 34., 34.),
-            "粘贴",
+            lang.text(Msg::Paste),
             Icon::Paste,
             p.accent,
         ) {
             match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 Ok(text) => self.opts.ticket = text.trim().to_owned(),
-                Err(_) => self.ui.notify("剪贴板中没有可用文本"),
+                Err(_) => self.ui.notify(Msg::EmptyClipboard),
             }
         }
         if !self.opts.ticket.is_empty()
             && tool(
                 ui,
                 rect(ui, w - 214., iy + 5., 32., 34.),
-                "清空",
+                lang.text(Msg::Clear),
                 Icon::Clear,
                 p.sub,
             )
@@ -293,12 +294,12 @@ impl Desktop {
         let connect = rect(ui, w - 128., iy, 128., 44.);
         if !self.can_dial() {
             fill(ui, connect, 10., BLUE.gamma_multiply(0.42));
-            centered(ui, connect, "连接", 16., WHITE);
+            centered(ui, connect, lang.text(Msg::Connect), 16., WHITE);
             if sharing && self.session.as_ref().is_some_and(|s| !s.can_suspend()) {
                 ui.interact(connect, ui.id().with("busy"), Sense::hover())
-                    .on_hover_text("有接入请求或正在共享，请先结束当前连接");
+                    .on_hover_text(lang.text(Msg::Busy));
             }
-        } else if button(ui, connect, "连接", BLUE)
+        } else if button(ui, connect, lang.text(Msg::Connect), BLUE)
             || (edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)))
         {
             self.start(Mode::Client, ui.ctx())
@@ -306,7 +307,7 @@ impl Desktop {
         if check(
             ui,
             iy + 68.,
-            "跨系统自动映射 Cmd ↔ Ctrl",
+            lang.text(Msg::AutoMap),
             self.opts.swap_cmd_ctrl.unwrap_or(true),
             p,
         ) {
@@ -322,21 +323,21 @@ impl Desktop {
         }
         let cw = (w - 24.) / 3.;
         for (i, (symbol, name, value)) in [
-            (Icon::Network, "中继与网络", mode.to_owned()),
+            (Icon::Network, lang.text(Msg::Network), mode.to_owned()),
             (
                 Icon::Clock,
-                "最近连接",
-                format!("{} 台设备", self.ui.history.entries.len()),
+                lang.text(Msg::History),
+                lang.devices(self.ui.history.entries.len()),
             ),
             (
                 Icon::Clip,
-                "剪贴板与安全",
+                lang.text(Msg::Clipboard),
                 if !self.ui.clipboard {
-                    "已关闭"
+                    lang.text(Msg::Disabled)
                 } else if live && t.sync_epoch().is_none() {
-                    "同步已暂停"
+                    lang.text(Msg::Paused)
                 } else {
-                    "已开启"
+                    lang.text(Msg::Enabled)
                 }
                 .into(),
             ),
@@ -367,27 +368,28 @@ impl Desktop {
     }
 
     fn permission_card(&mut self, ui: &mut Ui, p: &Palette, y: f32, w: f32, status: Permissions) {
+        let lang = self.ui.language;
         fill(ui, rect(ui, 0., y, w, 76.), 10., p.card);
         let access = |granted| {
             if granted {
-                ("已授权", p.ok)
+                (lang.text(Msg::Granted), p.ok)
             } else {
-                ("未授权", RED)
+                (lang.text(Msg::Missing), RED)
             }
         };
         for (x, name, granted, action, pane) in [
             (
                 12.,
-                "录屏与系统录音",
+                lang.text(Msg::Screen),
                 status.screen,
-                "打开录屏设置",
+                lang.text(Msg::OpenScreen),
                 Pane::Screen,
             ),
             (
                 w * 0.42,
-                "辅助功能",
+                lang.text(Msg::Access),
                 status.accessibility,
-                "打开辅助功能设置",
+                lang.text(Msg::OpenAccess),
                 Pane::Accessibility,
             ),
         ] {
@@ -401,22 +403,20 @@ impl Desktop {
             }
             label(ui, x, y + 35., action, 13., p.accent);
             if response.clicked() && !pane.open() {
-                self.ui.notify("无法打开系统设置，请手动前往隐私与安全性");
+                self.ui.notify(Msg::OpenFailed);
             }
         }
-        if button(ui, rect(ui, w - 104., y + 9., 92., 32.), "重新检测", BLUE) {
+        if button(
+            ui,
+            rect(ui, w - 104., y + 9., 92., 32.),
+            lang.text(Msg::Recheck),
+            BLUE,
+        ) {
             self.permissions = Permissions::detect();
             if self.permissions.is_some_and(|s| !s.missing()) {
-                self.ui.notify("权限已就绪，录屏授权后请重启 NearDesk");
+                self.ui.notify(Msg::Restart);
             }
         }
-        label(
-            ui,
-            12.,
-            y + 60.,
-            "授权录屏后请重启应用。重装后仍缺权限，请先点减号移除旧条目再点上方入口重新授权。",
-            12.,
-            p.sub,
-        );
+        label(ui, 12., y + 60., lang.text(Msg::PermissionHint), 12., p.sub);
     }
 }

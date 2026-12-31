@@ -36,10 +36,17 @@ with tempfile.TemporaryDirectory(dir="target") as stage:
     assert icon[:4] == b"icns" and int.from_bytes(icon[4:8], "big") == len(icon)
     assert (contents / "Resources/USER-GUIDE.md").is_file()
 
-source = Path("packaging/windows/package-zip.ps1").read_bytes()
+    for name in ("README.md", "README.zh-CN.md"):
+        assert (contents / "Resources" / name).read_bytes() == Path(name).read_bytes()
+
+source = Path("packaging/windows/package-installer.ps1").read_bytes()
 parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_powershell.language()))
 assert not parser.parse(source).root_node.has_error
-for token in (b"neardesk.exe", b"USER-GUIDE.md", b"README.md",
-              b"Compress-Archive", b"NearDesk-windows.zip", b"$LASTEXITCODE"):
+for token in (b"neardesk.iss", b"ISCC.exe", b"$LASTEXITCODE"):
     assert token in source
+installer = Path("packaging/windows/neardesk.iss").read_text()
+for name in ("neardesk.exe", "USER-GUIDE.md", "README.md", "README.zh-CN.md"):
+    assert f'{name}"; DestDir: "{{app}}"' in installer
+for name, other in (("README.md", "README.zh-CN.md"), ("README.zh-CN.md", "README.md")):
+    assert f"]({other})" in Path(name).read_text()[:160]
 print("Package structure and script checks passed")
