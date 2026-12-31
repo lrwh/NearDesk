@@ -2102,7 +2102,20 @@ mod tests {
         assert!(code(&host).await == first);
         drop(host);
         drop(identity.listener.lock().await);
-        let _occupied = std::net::UdpSocket::bind(("0.0.0.0", port))?;
+        // iroh can retain the socket briefly after close (the same race
+        // handled by bind_host). Require a real competing owner before
+        // testing the fallback, without relying on teardown scheduling.
+        let _occupied = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match std::net::UdpSocket::bind(("0.0.0.0", port)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(20)).await
+                    }
+                    result => break result,
+                }
+            }
+        })
+        .await??;
         let host = listen(identity.clone());
         let changed = code(&host).await;
         let new_port = identity.credentials().1.unwrap();
