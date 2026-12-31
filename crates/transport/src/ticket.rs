@@ -120,7 +120,20 @@ pub(super) fn direct(
     if matches!(mode, RelaySelection::RelayOnly(_)) {
         return Vec::new();
     }
-    let local = local_ips(&interfaces());
+    let interfaces = interfaces();
+    let local = local_ips(&interfaces);
+    // netdev reads SIOCGIFAFLAG_IN6 on macOS. Only consider addresses
+    // that iroh still advertises, even if the interface list lags behind.
+    let flags: BTreeMap<_, _> = interfaces
+        .iter()
+        .flat_map(|iface| {
+            iface
+                .ipv6
+                .iter()
+                .zip(&iface.ipv6_addr_flags)
+                .map(|(net, f)| (net.addr(), *f))
+        })
+        .collect();
     let has_interfaces = local.keys().any(|ip| !ip.is_loopback());
     let mut reflected = Vec::new();
     let mut lan = Vec::new();
@@ -147,7 +160,16 @@ pub(super) fn direct(
                 // Global addresses need neither a Darwin interface index nor flow label.
                 let normalized = SocketAddr::new(ip, addr.port());
                 let same_port = bound.iter().any(|b| b.is_ipv6() && b.port() == addr.port());
-                global_v6.push((kind != Some(Local::Default), !same_port, normalized));
+                let f = flags.get(&v6).copied().unwrap_or_default();
+                if f.tentative || f.duplicated || f.deprecated {
+                    continue;
+                }
+                global_v6.push((
+                    kind != Some(Local::Default),
+                    f.temporary,
+                    !same_port,
+                    normalized,
+                ));
             }
             _ => {}
         }
@@ -160,7 +182,7 @@ pub(super) fn direct(
         .min()
         .into_iter()
         .chain(lan.into_iter().take(2).map(|(_, addr)| addr))
-        .chain(global_v6.into_iter().min().map(|(_, _, addr)| addr))
+        .chain(global_v6.into_iter().min().map(|(_, _, _, addr)| addr))
         .take(if disabled { 4 } else { 3 })
         .collect();
     if disabled && selected.is_empty() {
@@ -385,5 +407,39 @@ fn darwin_scopes_and_transient_interfaces_do_not_change_global_hint() {
             ),
             [expected]
         );
+    }
+}
+
+#[test]
+fn stable_ipv6_wins_over_rotating_privacy_addresses_only_while_advertised() {
+    use netdev::interface::ipv6_addr_flags::Ipv6AddrFlags;
+    let mut iface = Interface::dummy();
+    iface.name = "en0".into();
+    iface.default = true;
+    for (idx, name) in ["2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::9"]
+        .iter()
+        .enumerate()
+    {
+        iface.ipv6.push(format!("{name}/64").parse().unwrap());
+        iface.ipv6_addr_flags.push(Ipv6AddrFlags {
+            deprecated: idx == 0,
+            temporary: idx == 1 || idx == 2,
+            ..Default::default()
+        });
+    }
+    let addr = |id| SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, id], 45000));
+    for temporary in [2, 3] {
+        let select = |stable: bool| {
+            direct(
+                &RelaySelection::DefaultPublic,
+                [addr(1), addr(temporary)]
+                    .into_iter()
+                    .chain(stable.then(|| addr(9))),
+                &[],
+                || vec![iface.clone()],
+            )
+        };
+        assert_eq!(select(true), [addr(9)]);
+        assert_eq!(select(false), [addr(temporary)]);
     }
 }
