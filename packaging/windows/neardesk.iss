@@ -19,6 +19,7 @@ OutputBaseFilename=NearDesk-{#AppVersion}-windows-x64-setup
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\neardesk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion

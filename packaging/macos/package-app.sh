@@ -11,7 +11,7 @@ app=${NEARDESK_DIST-${RA_DIST:-target/dist}}/NearDesk.app
 if [[ -e "$app" ]]; then echo "Move existing $app before packaging" >&2; exit 1; fi
 mkdir -p "$app/Contents/"{MacOS,Resources}
 install -m755 "${binary:-target/release/neardesk}" "$app/Contents/MacOS/neardesk"
-install -m644 packaging/macos/NearDesk.icns README.md README.zh-CN.md docs/USER-GUIDE.md "$app/Contents/Resources/"
+install -m644 packaging/macos/NearDesk.icns LICENSE README.md README.zh-CN.md docs/USER-GUIDE.md "$app/Contents/Resources/"
 cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

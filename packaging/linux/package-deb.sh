@@ -4,6 +4,10 @@ umask 022
 cd "$(dirname "$0")/../.."
 version=$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)
 arch=$(dpkg --print-architecture)
+case "$arch" in
+  amd64) cpu=x64 ;;
+  *) cpu=$arch ;;
+esac
 mkdir -p target/dist
 stage=$(mktemp -d target/dist/stage.XXXXXX)
 chmod 755 "$stage"
@@ -16,6 +20,7 @@ install -Dm755 "${binary:-target/release/neardesk}" "$stage/usr/bin/neardesk"
 strip --strip-unneeded "$stage/usr/bin/neardesk"
 install -Dm644 packaging/linux/neardesk.desktop "$stage/usr/share/applications/neardesk.desktop"
 install -m644 -D -t "$stage/usr/share/doc/neardesk" README.md README.zh-CN.md
+install -Dm644 LICENSE "$stage/usr/share/doc/neardesk/copyright"
 install -Dm644 docs/USER-GUIDE.md "$stage/usr/share/doc/neardesk/USER-GUIDE.md"
 install -Dm644 packaging/icon.png "$stage/usr/share/icons/hicolor/256x256/apps/neardesk.png"
 mkdir -p "$stage/DEBIAN"
@@ -32,4 +37,4 @@ Suggests: ffmpeg, vainfo, mesa-va-drivers
 Description: Interactive desktop assistance with per-connection consent
  Supports direct connections and optional relays.
 CONTROL
-dpkg-deb -Zzstd --root-owner-group --build "$stage" "target/dist/neardesk_${version}_${arch}.deb"
+dpkg-deb -Zzstd --root-owner-group --build "$stage" "target/dist/NearDesk-${version}-linux-${cpu}.deb"
