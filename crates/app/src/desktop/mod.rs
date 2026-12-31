@@ -191,12 +191,7 @@ impl State {
 impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let p = Palette::new(self.ui.dark);
-        let t = self
-            .session
-            .as_ref()
-            .map(|a| a.snapshot())
-            .unwrap_or_default();
-        self.poll_job(ui.ctx());
+        let t = self.frame_snapshot(ui.ctx());
         let connected = t.state == Status::Connected;
         if t.pending.is_some() {
             self.ui.reveal = false;
@@ -301,6 +296,15 @@ impl eframe::App for Desktop {
     }
 }
 impl Desktop {
+    fn frame_snapshot(&mut self, ctx: &Context) -> SessionTelemetry {
+        // A vault completion can start a session. An earlier Idle snapshot
+        // would immediately tear down the just-started dial in handle_end.
+        self.poll_job(ctx);
+        self.session
+            .as_ref()
+            .map(|a| a.snapshot())
+            .unwrap_or_default()
+    }
     fn notice(&mut self, ui: &Ui) -> Option<Rect> {
         if let Some((text, start)) = self.ui.message {
             if start.elapsed() < Duration::from_secs(3) {
@@ -597,6 +601,33 @@ mod standby_tests {
             .ticket
             .unwrap()
     }
+    #[tokio::test]
+    async fn completed_vault_read_dials_before_sampling_state() {
+        let ctx = Context::default();
+        let mut app = desktop();
+        let mut peer = desktop();
+        peer.start(Mode::Host, &ctx);
+        let raw = waiting(&peer).await;
+        let _ = app.ui.history.remember(&raw);
+        app.ui.page = Page::History;
+        let e = &mut app.ui.history.entries[0];
+        e.ticket = None;
+        e.saved = true;
+        let (tx, result) = std::sync::mpsc::channel();
+        assert!(tx.send(Ok(Some(raw))).is_ok());
+        app.ui.job = Some(Job {
+            id: e.device.clone().unwrap(),
+            action: Action::Connect,
+            result,
+        });
+        let snapshot = app.frame_snapshot(&ctx);
+        app.handle_end(&ctx, &snapshot);
+        assert!(app.session.is_some());
+        wait(&peer, |t| t.pending.is_some()).await;
+        assert_ne!(app.frame_snapshot(&ctx).state, Status::Connected);
+        app.stop(&ctx);
+    }
+
     #[tokio::test]
     async fn precise_connection_errors() {
         let mut app = desktop();
