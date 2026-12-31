@@ -65,6 +65,10 @@ impl Video {
             f.height,
             f.width,
             f.height,
+            0,
+            0,
+            1f32.to_bits(),
+            1f32.to_bits(),
         ];
         let uniform = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -174,33 +178,42 @@ impl Video {
         );
     }
 
-    pub fn paint(&self, ui: &egui::Ui, queue: &wgpu::Queue, cas: bool) -> egui::Rect {
-        let rect = crate::input_map::fit_video_rect(
-            ui.available_rect_before_wrap(),
-            self.layout.0,
-            self.layout.1,
-        );
-        // Match egui's viewport rounding, including fractional DPI and origin.
+    pub fn paint(
+        &self,
+        ui: &egui::Ui,
+        queue: &wgpu::Queue,
+        cas: bool,
+        view: &mut crate::view::View,
+    ) -> egui::Rect {
+        let area = ui.available_rect_before_wrap();
         let ppp = ui.ctx().pixels_per_point();
-        let screen = ui.ctx().viewport_rect().size() * ppp;
-        let viewport = egui::PaintCallbackInfo {
-            viewport: rect,
-            clip_rect: ui.clip_rect(),
-            pixels_per_point: ppp,
-            screen_size_px: [screen.x.round() as u32, screen.y.round() as u32],
+        let full = view.layout(area, ppp, self.layout.0, self.layout.1);
+        let visible = full.intersect(area).intersect(ui.clip_rect());
+        if !visible.is_positive() {
+            return egui::Rect::NOTHING;
         }
-        .viewport_in_pixels();
+        let visible = egui::Rect::from_min_max(
+            ((visible.min.to_vec2() * ppp).round() / ppp).to_pos2(),
+            ((visible.max.to_vec2() * ppp).round() / ppp).to_pos2(),
+        );
+        let origin = (visible.min - full.min) / full.size();
+        let scale = visible.size() / full.size();
         self.output(
             queue,
-            viewport.width_px as u32,
-            viewport.height_px as u32,
+            (full.width() * ppp).round() as u32,
+            (full.height() * ppp).round() as u32,
             cas,
         );
+        queue.write_buffer(
+            &self.uniform,
+            32,
+            bytemuck::cast_slice(&[origin.x, origin.y, scale.x, scale.y]),
+        );
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-            rect,
+            visible,
             self.draw.clone(),
         ));
-        rect
+        full
     }
 }
 

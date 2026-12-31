@@ -133,14 +133,28 @@ pub struct RemoteInput {
 }
 
 impl RemoteInput {
+    pub fn release(&mut self, session: &ActiveSession) {
+        if self.focused {
+            for button in self.buttons.drain() {
+                session.send_input(InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                });
+            }
+            session.send_input(InputEvent::ReleaseAllModifiers);
+            *self = Self::default();
+        }
+    }
+
     pub fn forward(
         &mut self,
         i: &egui::InputState,
         rect: egui::Rect,
         session: &ActiveSession,
         overlays: &[egui::Rect],
+        displayed: u32,
     ) {
-        self.forward_events(i, rect, overlays, session.display_id(), |event| {
+        self.forward_events(i, rect, overlays, displayed, |event| {
             session.send_input(event)
         });
     }
@@ -260,6 +274,9 @@ impl RemoteInput {
                     pressed,
                     ..
                 } => {
+                    if crate::view::shortcut(key) {
+                        continue;
+                    }
                     if let Some(code) = map_egui_key(physical_key.unwrap_or(key)) {
                         send(InputEvent::Key { code, pressed });
                     }
@@ -426,5 +443,41 @@ fn coalesce_motion_preserve_drag_scroll_and_focus_release() {
             click(false),
             ReleaseAllModifiers
         ]
+    );
+}
+
+#[test]
+fn clipped_view_maps_full_frame_and_excludes_local_controls() {
+    use egui::{Event, Key, Rect, pos2, vec2};
+    let area = Rect::from_min_size(pos2(0., 42.), vec2(760., 478.));
+    let mut view = crate::view::View::default();
+    view.adjust(Key::F7);
+    view.pan = vec2(100., -50.);
+    let rect = view.layout(area, 2., 2000, 1200);
+    let toolbar = Rect::from_min_max(pos2(0., 0.), pos2(760., 42.));
+    let menu = Rect::from_min_size(area.min, vec2(280., 260.));
+    let mut state = egui::InputState::default();
+    state.focused = true;
+    state.events = vec![
+        Event::PointerMoved(toolbar.center()),
+        Event::PointerMoved(menu.center()),
+        Event::PointerMoved(area.center()),
+        Event::Key {
+            key: Key::F10,
+            physical_key: Some(Key::F10),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        },
+    ];
+    let mut events = vec![];
+    RemoteInput::default().forward_events(&state, rect, &[toolbar, menu], 77, |e| events.push(e));
+    assert_eq!(
+        events,
+        [InputEvent::MouseMove {
+            x: 0.4,
+            y: 350. / 600.,
+            display_id: 77
+        }]
     );
 }

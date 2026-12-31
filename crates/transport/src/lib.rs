@@ -146,7 +146,7 @@ impl TransportEndpoint {
         }
         if let Some(port) = preferred {
             // A just-closed endpoint can still have socket tasks winding down.
-            for delay in [0, 40, 120] {
+            for delay in [0, 40, 120, 250, 500] {
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
@@ -260,11 +260,17 @@ impl TransportEndpoint {
         }
         if !matches!(self.config.relay, RelaySelection::RelayOnly(_)) {
             let mut previous = self.endpoint.addr();
-            for _ in 0..12 {
+            let mut stable = 0;
+            for _ in 0..16 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let current = self.endpoint.addr();
-                if current == previous && current.ip_addrs().next().is_some() {
-                    break;
+                if current == previous && current.ip_addrs().any(|a| !a.ip().is_loopback()) {
+                    stable += 1;
+                    if stable >= 5 {
+                        break;
+                    }
+                } else {
+                    stable = 0;
                 }
                 previous = current;
             }

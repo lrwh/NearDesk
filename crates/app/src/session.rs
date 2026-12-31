@@ -73,6 +73,11 @@ pub struct SessionTelemetry {
     pub decode_ms: f32,
     pub decoder: &'static str,
     pub decoder_fallback: bool,
+    pub decode_note: &'static str,
+    pub decode_errors: u32,
+    pub retries: u8,
+    pub last_idr: Option<u64>,
+    pub first_decoder: &'static str,
     #[cfg(test)]
     refinements: u32,
     #[cfg(test)]
@@ -125,6 +130,11 @@ impl Default for SessionTelemetry {
             decode_ms: 0.,
             decoder: "等待首帧",
             decoder_fallback: false,
+            decode_note: "等待关键帧",
+            decode_errors: 0,
+            retries: 0,
+            last_idr: None,
+            first_decoder: "等待首帧",
             #[cfg(test)]
             refinements: 0,
             #[cfg(test)]
@@ -415,7 +425,10 @@ pub fn start_host_session(
     let tel_clone = Arc::clone(&telemetry);
 
     rt.spawn(async move {
-        let _listener = opts.identity.listener.lock().await;
+        // Drop the host identity (including its file lock) before waking
+        // anyone waiting for listener teardown.
+        let _listener = opts.identity.listener.clone().lock_owned().await;
+        let opts = opts;
         if *shutdown_rx.borrow() {
             return;
         }
@@ -1523,6 +1536,7 @@ pub fn start_client_session(
             decode_loop(
                 packets,
                 decoder,
+                registry,
                 metrics,
                 latest_frame,
                 recovery_tx,
@@ -1575,12 +1589,21 @@ pub fn start_client_session(
             match queue.try_send(pkt) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
-                Err(mpsc::error::TrySendError::Full(p)) if p.header.is_keyframe => {
-                    if queue.send(p).await.is_err() {
-                        break;
+                Err(mpsc::error::TrySendError::Full(p)) => {
+                    // A short burst need not break the whole prediction chain.
+                    // Never discard an IDR, but cancellation must win even then.
+                    tokio::select! {
+                        biased;
+                        _=shutdown_rx.changed()=>break,
+                        slot=queue.reserve()=>match slot{
+                            Ok(slot)=>slot.send(p),
+                            Err(_)=>break,
+                        },
+                        _=tokio::time::sleep(Duration::from_millis(8)), if !p.header.is_keyframe=>{
+                            tel_clone.lock().skipped+=1;
+                        }
                     }
                 }
-                Err(_) => tel_clone.lock().skipped += 1,
             }
         }
         drop(queue);
@@ -1626,44 +1649,79 @@ fn encode_with_fallback(
 }
 
 const SOFTWARE: (CodecKind, PixelFormat) = (CodecKind::H264, PixelFormat::Nv12);
+#[derive(Default)]
+struct Recovery {
+    due: Option<Instant>,
+    attempts: u8,
+    requested: bool,
+}
+impl Recovery {
+    fn schedule(&mut self, now: Instant) {
+        self.requested = false;
+        self.due = [5, 20]
+            .get(self.attempts as usize)
+            .map(|delay| now + Duration::from_secs(*delay));
+    }
+    fn ready(
+        &mut self,
+        now: Instant,
+        key: bool,
+        tx: &mpsc::UnboundedSender<ControlMessage>,
+    ) -> bool {
+        if self.due.is_none_or(|due| now < due) {
+            return false;
+        }
+        if !key {
+            if !self.requested {
+                self.requested = true;
+                let _ = tx.send(ControlMessage::RequestKeyframe {
+                    reason: KeyframeReason::DecoderRecovery,
+                });
+            }
+            return false;
+        }
+        self.attempts += 1;
+        self.due = None;
+        true
+    }
+}
+
 fn decode_loop(
     mut packets: mpsc::Receiver<neardesk_transport::ReceivedVideoFrame>,
     mut decoder: Box<dyn neardesk_codec::VideoDecoder>,
+    registry: Registry,
     metrics: Arc<Mutex<SessionTelemetry>>,
     latest_frame: LatestFrameSlot,
     recovery_tx: mpsc::UnboundedSender<ControlMessage>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut order = crate::flow::FrameOrder::default();
+    let mut retry = Recovery::default();
+    let mut current = {
+        let mut t = metrics.lock();
+        t.first_decoder = decoder.backend();
+        t.decode_note = if decoder.backend() == "OpenH264" {
+            "初始软件解码"
+        } else {
+            "初始 FFmpeg 解码"
+        };
+        (t.codec, t.pixel_format)
+    };
     let mut fallback = false;
     while let Some(pkt) = packets.blocking_recv() {
-        let profile = (pkt.header.codec, pkt.header.pixel_format);
-        if profile == SOFTWARE
-            && pkt.header.is_keyframe
-            && !fallback
-            && (decoder.codec_kind() != profile.0 || metrics.lock().pixel_format != profile.1)
-        {
-            let Ok(sw) = Registry::default().decoder(
-                SOFTWARE,
-                EncoderConfig::low_latency_default(pkt.header.width, pkt.header.height),
-            ) else {
+        let h = pkt.header;
+        let profile = (h.codec, h.pixel_format);
+        let cfg = EncoderConfig::low_latency_default(h.width, h.height);
+        if profile != current && profile == SOFTWARE && h.is_keyframe {
+            let Ok(next) = registry.decoder(profile, cfg) else {
                 break;
             };
-            decoder = sw;
-            fallback = true;
+            decoder = next;
+            current = profile;
+            fallback = decoder.backend() == "OpenH264";
+            metrics.lock().decode_note = "收到 H.264/NV12 格式切换";
         }
-        if profile == SOFTWARE && !pkt.header.is_keyframe && decoder.codec_kind() != profile.0 {
-            if order.request(Instant::now()) {
-                let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
-                    reason: KeyframeReason::PacketLoss,
-                });
-            }
-            continue;
-        }
-        if fallback && profile != SOFTWARE {
-            continue;
-        }
-        if !order.accept(pkt.header.seq, pkt.header.is_keyframe) {
+        if profile != current || !order.accept(h.seq, h.is_keyframe) {
             if order.request(Instant::now()) {
                 let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
                     reason: KeyframeReason::PacketLoss,
@@ -1672,50 +1730,89 @@ fn decode_loop(
             continue;
         }
         let encoded = neardesk_codec::EncodedFrame {
-            seq: pkt.header.seq,
-            timestamp_us: pkt.header.timestamp_us,
-            width: pkt.header.width,
-            height: pkt.header.height,
-            codec: pkt.header.codec,
-            pixel_format: pkt.header.pixel_format,
-            is_keyframe: pkt.header.is_keyframe,
+            seq: h.seq,
+            timestamp_us: h.timestamp_us,
+            width: h.width,
+            height: h.height,
+            codec: h.codec,
+            pixel_format: h.pixel_format,
+            is_keyframe: h.is_keyframe,
             data: pkt.payload,
         };
-
         let started = Instant::now();
-        match decoder.decode(&encoded) {
-            Ok(Some(decoded)) => {
-                let w = decoded.width;
-                let h = decoded.height;
-                let fmt = decoded.pixel_format;
-                latest_frame.publish(decoded);
-                {
-                    let mut t = metrics.lock();
-                    t.codec = profile.0;
-                    t.decoder = decoder.backend();
-                    t.decoder_fallback = fallback;
-                    t.decode_ms = started.elapsed().as_secs_f32() * 1000.;
-                    t.width = w;
-                    t.height = h;
-                    t.pixel_format = fmt;
-                }
-                repaint();
+        // Keep the working software decoder until a fresh FFmpeg instance
+        // actually decodes the IDR. On failure reuse that very IDR locally.
+        let mut recovered = None;
+        if retry.ready(started, h.is_keyframe, &recovery_tx) {
+            metrics.lock().retries = retry.attempts;
+            if let Ok(mut candidate) = registry.decoder(profile, cfg)
+                && candidate.backend() != "OpenH264"
+                && let Ok(Some(frame)) = candidate.decode(&encoded)
+            {
+                decoder = candidate;
+                recovered = Some(frame);
+                fallback = false;
+                metrics.lock().decode_note = "关键帧恢复成功";
+            } else {
+                retry.schedule(Instant::now());
+                let mut t = metrics.lock();
+                t.decode_errors += 1;
+                t.decode_note = "恢复失败，继续软件解码";
             }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::debug!("decode error (requesting keyframe): {e}");
-                if !fallback {
-                    let Ok(sw) = Registry::default().decoder(
-                        SOFTWARE,
-                        EncoderConfig::low_latency_default(encoded.width, encoded.height),
-                    ) else {
-                        break;
-                    };
-                    decoder = sw;
-                    fallback = true;
+        }
+        let mut result = match recovered {
+            Some(frame) => Ok(Some(frame)),
+            None => decoder.decode(&encoded),
+        };
+        if result.is_err() {
+            let accelerated = decoder.backend() != "OpenH264";
+            {
+                let mut t = metrics.lock();
+                t.decode_errors += 1;
+                t.decode_note = if accelerated {
+                    "FFmpeg 解码失败或超时"
+                } else {
+                    "OpenH264 解码失败"
+                };
+            }
+            if accelerated {
+                let Ok(sw) = Registry::default().decoder(SOFTWARE, cfg) else {
+                    break;
+                };
+                decoder = sw;
+                current = SOFTWARE;
+                fallback = true;
+                retry.schedule(Instant::now());
+                if profile != SOFTWARE {
                     let _ = order.request(Instant::now());
                     let _ = recovery_tx.send(ControlMessage::UseSoftware);
-                } else if order.request(Instant::now()) {
+                    continue;
+                }
+                if h.is_keyframe {
+                    result = decoder.decode(&encoded);
+                }
+            }
+        }
+        match result {
+            Ok(Some(decoded)) => {
+                let mut t = metrics.lock();
+                t.codec = profile.0;
+                if h.is_keyframe {
+                    t.last_idr = Some(h.seq);
+                }
+                t.decoder = decoder.backend();
+                t.decoder_fallback = fallback;
+                t.decode_ms = started.elapsed().as_secs_f32() * 1000.;
+                t.width = decoded.width;
+                t.height = decoded.height;
+                t.pixel_format = decoded.pixel_format;
+                drop(t);
+                latest_frame.publish(decoded);
+                repaint();
+            }
+            Ok(None) if !h.is_keyframe => (),
+            _ => {
+                if order.request(Instant::now()) {
                     let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
                         reason: KeyframeReason::DecoderRecovery,
                     });
@@ -1723,6 +1820,25 @@ fn decode_loop(
             }
         }
     }
+}
+
+#[test]
+fn recovery_is_keyframe_only_and_bounded() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut r = Recovery::default();
+    let now = Instant::now();
+    for delay in [5, 20] {
+        r.schedule(now);
+        assert!(!r.ready(now, true, &tx));
+        let due = now + Duration::from_secs(delay);
+        for _ in 0..10 {
+            assert!(!r.ready(due, false, &tx));
+        }
+        assert!(rx.try_recv().is_ok() && rx.try_recv().is_err());
+        assert!(r.ready(due, true, &tx));
+    }
+    r.schedule(now);
+    assert!(!r.ready(now + Duration::from_secs(600), true, &tx));
 }
 // Only moves carry a display ID. A delayed old-screen move must not leave
 // its following click targeting the new display or Quartz's fallback point.
@@ -1986,7 +2102,20 @@ mod tests {
         assert!(code(&host).await == first);
         drop(host);
         drop(identity.listener.lock().await);
-        let _occupied = std::net::UdpSocket::bind(("0.0.0.0", port))?;
+        // iroh can retain the socket briefly after close (the same race
+        // handled by bind_host). Require a real competing owner before
+        // testing the fallback, without relying on teardown scheduling.
+        let _occupied = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match std::net::UdpSocket::bind(("0.0.0.0", port)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(20)).await
+                    }
+                    result => break result,
+                }
+            }
+        })
+        .await??;
         let host = listen(identity.clone());
         let changed = code(&host).await;
         let new_port = identity.credentials().1.unwrap();
@@ -2007,9 +2136,25 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn refresh_revokes_pending_and_connected_and_rejects_old_handshake() -> anyhow::Result<()>
     {
-        let identity = Identity::desktop()?;
+        let dir = tempfile::tempdir()?;
+        let open = || Identity::open(Some(dir.path().join("host_identity.json")));
+        let identity = open()?;
         let old = listen(identity.clone());
         let first = code(&old).await;
+        let mut variant = ConnectionTicket::decode_string(&first)?;
+        variant.direct_addrs.push(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            identity.credentials().1.unwrap(),
+        )));
+        variant.direct_addrs.reverse();
+        variant.relay_urls = vec!["https://a.invalid/".into(), "https://b.invalid/".into()];
+        let alternate = variant.encode_string()?;
+        let before = dial(alternate.clone());
+        until(|| old.snapshot().pending.is_some()).await;
+        old.answer(old.snapshot().pending.unwrap().0, None);
+        until(|| before.snapshot().state == ConnectionState::Error("access denied".into())).await;
+        drop(before);
+        until(|| old.snapshot().pending.is_none()).await;
         let waiting = dial(first.clone());
         until(|| old.snapshot().pending.is_some()).await;
         let pending = old.snapshot().pending.unwrap().0;
@@ -2026,11 +2171,28 @@ mod tests {
         a.session_token = b.session_token;
         assert!(a == b);
         // Observe token comparison on the live replacement listener, not just a client timeout.
-        let denied = dial(first);
-        until(|| host.snapshot().rejected_token).await;
-        until(|| denied.snapshot().state == ConnectionState::Error("expired ticket".into())).await;
-        assert!(host.snapshot().pending.is_none());
-        drop(denied);
+        variant.relay_urls.reverse();
+        let variants = [first, alternate, variant.encode_string()?];
+        for raw in &variants {
+            let denied = dial(raw.clone());
+            until(|| host.snapshot().rejected_token).await;
+            until(|| denied.snapshot().state == ConnectionState::Error("expired ticket".into()))
+                .await;
+            assert!(host.snapshot().pending.is_none());
+            drop(denied);
+        }
+        drop(host);
+        drop(identity.listener.lock().await);
+        drop(identity);
+        let identity = open()?;
+        let host = listen(identity.clone());
+        assert!(code(&host).await == second);
+        for raw in variants {
+            let denied = dial(raw);
+            until(|| denied.snapshot().state == ConnectionState::Error("expired ticket".into()))
+                .await;
+            assert!(host.snapshot().pending.is_none());
+        }
         let client = dial(second);
         until(|| host.snapshot().pending.is_some()).await;
         host.answer(host.snapshot().pending.unwrap().0, Some(true));
@@ -2168,9 +2330,9 @@ mod tests {
         let mut remote = crate::input_map::RemoteInput::default();
         let mut input = eframe::egui::InputState::default();
         input.focused = true;
-        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[]);
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[], 0);
         input.focused = false;
-        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[]);
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[], 0);
         let mut last = None;
         while let Ok(msg) = rx.try_recv() {
             last = Some(msg);
@@ -2523,4 +2685,75 @@ fn stale_move_cannot_click_after_display_switch() {
     assert!(pointer_on_display(&mut last, 2, &click(false)));
     assert!(pointer_on_display(&mut last, 2, &motion(2)));
     assert!(pointer_on_display(&mut last, 2, &click(true)));
+}
+
+#[cfg(all(test, feature = "hwcodec"))]
+#[test]
+#[ignore = "requires a verified hardware H.264 decoder"]
+fn hardware_recovery_after_corrupt_idr() -> anyhow::Result<()> {
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+    use neardesk_transport::ReceivedVideoFrame;
+    let registry = Registry::probe(1280, 720);
+    let cfg = EncoderConfig::low_latency_default(1280, 720);
+    let decoder = registry.decoder(SOFTWARE, cfg)?;
+    let backend = decoder.backend();
+    assert!(matches!(
+        backend,
+        "FFmpeg VAAPI" | "FFmpeg VideoToolbox" | "FFmpeg CUDA"
+    ));
+    let f = SyntheticCapturer::new(1280, 720).capture_frame()?;
+    let good = Registry::default()
+        .encoder(SOFTWARE, cfg)?
+        .encode(&f)?
+        .unwrap();
+    assert!(good.is_keyframe);
+    let packet = |seq, payload: Vec<u8>| ReceivedVideoFrame {
+        header: VideoFrameHeader {
+            seq,
+            timestamp_us: 0,
+            width: 1280,
+            height: 720,
+            pixel_format: SOFTWARE.1,
+            codec: SOFTWARE.0,
+            is_keyframe: true,
+            payload_len: payload.len() as u32,
+        },
+        payload,
+    };
+    let (tx, rx) = mpsc::channel(2);
+    let (ctrl, _) = mpsc::unbounded_channel();
+    let metrics = Arc::new(Mutex::new(SessionTelemetry {
+        codec: SOFTWARE.0,
+        pixel_format: SOFTWARE.1,
+        ..Default::default()
+    }));
+    let m = metrics.clone();
+    let (out, frames) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        decode_loop(
+            rx,
+            decoder,
+            registry,
+            m,
+            Default::default(),
+            ctrl,
+            Arc::new(move || {
+                let _ = out.send(());
+            }),
+        )
+    });
+    tx.blocking_send(packet(0, vec![0, 0, 1, 0x65, 0]))?;
+    tx.blocking_send(packet(1, good.data.clone()))?;
+    frames.recv_timeout(Duration::from_secs(9))?;
+    assert_eq!(metrics.lock().decoder, "OpenH264");
+    std::thread::sleep(Duration::from_millis(5100));
+    tx.blocking_send(packet(2, good.data))?;
+    drop(tx);
+    worker.join().unwrap();
+    let t = metrics.lock();
+    assert_eq!(t.decoder, backend);
+    assert_eq!(t.retries, 1);
+    assert!(!t.decoder_fallback);
+    eprintln!("{backend} -> OpenH264 -> {backend}");
+    Ok(())
 }

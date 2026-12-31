@@ -5,7 +5,7 @@ mod widgets;
 use self::widgets::*;
 use super::{
     Desktop, Mode,
-    history::History,
+    history::{Action, History, Job},
     session::{ConnectionState as Status, SessionTelemetry},
 };
 use eframe::egui::*;
@@ -44,6 +44,7 @@ pub struct State {
     pub clipboard: bool,
     system_clipboard: Option<arboard::Clipboard>,
     history: History,
+    job: Option<Job>,
     hostname: String,
     reveal: bool,
     copied: Option<Instant>,
@@ -74,6 +75,7 @@ impl Default for State {
             clipboard: true,
             system_clipboard: None,
             history: Default::default(),
+            job: None,
             hostname,
             reveal: false,
             copied: None,
@@ -189,11 +191,7 @@ impl State {
 impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let p = Palette::new(self.ui.dark);
-        let t = self
-            .session
-            .as_ref()
-            .map(|a| a.snapshot())
-            .unwrap_or_default();
+        let t = self.frame_snapshot(ui.ctx());
         let connected = t.state == Status::Connected;
         if t.pending.is_some() {
             self.ui.reveal = false;
@@ -208,6 +206,8 @@ impl eframe::App for Desktop {
                 self.ui.recorded = true;
                 if self.ui.history.remember(&self.opts.ticket).is_err() {
                     self.ui.notify("最近连接保存失败")
+                } else if self.ui.history.entries.first().is_some_and(|e| e.saved) {
+                    self.history_action(0, Action::Store, ui.ctx());
                 }
             }
             self.viewer(ui, frame, &t, &p);
@@ -296,6 +296,15 @@ impl eframe::App for Desktop {
     }
 }
 impl Desktop {
+    fn frame_snapshot(&mut self, ctx: &Context) -> SessionTelemetry {
+        // A vault completion can start a session. An earlier Idle snapshot
+        // would immediately tear down the just-started dial in handle_end.
+        self.poll_job(ctx);
+        self.session
+            .as_ref()
+            .map(|a| a.snapshot())
+            .unwrap_or_default()
+    }
     fn notice(&mut self, ui: &Ui) -> Option<Rect> {
         if let Some((text, start)) = self.ui.message {
             if start.elapsed() < Duration::from_secs(3) {
@@ -350,7 +359,8 @@ impl Desktop {
             } else if e.starts_with("identity") {
                 "无法保存本机身份，已停止共享"
             } else if e == "expired ticket" {
-                "连接码已失效，请向对方索取新码"
+                self.opts.ticket.clear();
+                "连接码已失效，请在最近连接中粘贴新码更新"
             } else if e == "access denied" {
                 "对方已拒绝请求或确认超时"
             } else if e == "missing relay" {
@@ -592,6 +602,33 @@ mod standby_tests {
             .unwrap()
     }
     #[tokio::test]
+    async fn completed_vault_read_dials_before_sampling_state() {
+        let ctx = Context::default();
+        let mut app = desktop();
+        let mut peer = desktop();
+        peer.start(Mode::Host, &ctx);
+        let raw = waiting(&peer).await;
+        let _ = app.ui.history.remember(&raw);
+        app.ui.page = Page::History;
+        let e = &mut app.ui.history.entries[0];
+        e.ticket = None;
+        e.saved = true;
+        let (tx, result) = std::sync::mpsc::channel();
+        assert!(tx.send(Ok(Some(raw))).is_ok());
+        app.ui.job = Some(Job {
+            id: e.device.clone().unwrap(),
+            action: Action::Connect,
+            result,
+        });
+        let snapshot = app.frame_snapshot(&ctx);
+        app.handle_end(&ctx, &snapshot);
+        assert!(app.session.is_some());
+        wait(&peer, |t| t.pending.is_some()).await;
+        assert_ne!(app.frame_snapshot(&ctx).state, Status::Connected);
+        app.stop(&ctx);
+    }
+
+    #[tokio::test]
     async fn precise_connection_errors() {
         let mut app = desktop();
         let ctx = Context::default();
@@ -634,8 +671,9 @@ mod standby_tests {
         for action in ["cancel", "reject", "disconnect", "remote"] {
             let mut peer = desktop();
             peer.start(Mode::Host, &ctx);
-            app.opts.ticket = waiting(&peer).await;
-            app.start(Mode::Client, &ctx);
+            let ticket = waiting(&peer).await;
+            let _ = app.ui.history.remember(&ticket);
+            app.history_action(0, Action::Connect, &ctx);
             assert!(!app.can_dial() && app.resume_host_after_client);
             let id = wait(&peer, |t| t.pending.is_some())
                 .await

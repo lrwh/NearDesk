@@ -20,27 +20,35 @@ impl Registry {
         #[cfg(feature = "hwcodec")]
         if crate::setting!("HW").as_deref() != Ok("off") {
             use std::{
-                sync::{Mutex, OnceLock},
+                sync::{Arc, Mutex, OnceLock},
                 time::Instant,
             };
-            type Entry = ((u32, u32), Instant, Registry);
+            type Entry = ((u32, u32), Instant, Arc<OnceLock<Registry>>);
             static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
             let mut cache = CACHE
                 .get_or_init(Default::default)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             cache.retain(|(_, t, _)| t.elapsed().as_secs() < 60);
-            if let Some((_, _, r)) = cache.iter().find(|(k, _, _)| *k == (width, height)) {
-                return r.clone();
-            }
-            let r = Self {
-                devices: ffmpeg::probe(width, height),
+            // Serialize duplicate probes only. A slow driver at one size
+            // must not block every unrelated session or cached lookup.
+            let slot = if let Some((_, _, r)) = cache.iter().find(|(k, _, _)| *k == (width, height))
+            {
+                r.clone()
+            } else {
+                if cache.len() >= 8 {
+                    cache.remove(0);
+                }
+                let slot = Arc::new(OnceLock::new());
+                cache.push(((width, height), Instant::now(), slot.clone()));
+                slot
             };
-            if cache.len() >= 8 {
-                cache.remove(0);
-            }
-            cache.push(((width, height), Instant::now(), r.clone()));
-            return r;
+            drop(cache);
+            return slot
+                .get_or_init(|| Self {
+                    devices: ffmpeg::probe(width, height),
+                })
+                .clone();
         }
         let _ = (width, height);
         Self::default()

@@ -108,7 +108,7 @@ cargo build --release --workspace
    GUI 界面会显示以 `ra3:` 开头的连接 Ticket，点击「Copy Ticket」复制。
 3. **在 macOS 上启动主控端（Client）**：
    ```bash
-   cargo run --release -p neardesk-app -- --mode client --relay-url http://192.168.1.50:3340 --ticket ra3:...
+   cargo run --release -p neardesk-app -- --mode client --relay-url http://192.168.1.50:3340
    ```
 4. 在被控端核对主控身份并授权。**验收核对项**：
    - 顶部状态栏显示 `Connected`、路径标签（`P2P Direct` 或 `Relay`）、实时 `RTT (ms)`、`FPS` 与分辨率。
