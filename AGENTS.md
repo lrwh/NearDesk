@@ -27,6 +27,13 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 - 按[三端打包指南](docs/PACKAGING.md)使用 Linux 的 `packaging/linux/package-deb.sh`、macOS 的 `packaging/macos/package-dmg.sh` 或 Windows 的 `packaging/windows/package-installer.ps1`。分别记录构建架构、包内容、校验值和目标系统实测结果。交叉编译、脚本语法或占位包结构检查不能证明原生启动、签名和系统权限正常。
 
+## GitHub Release Notes
+
+- 每次发版在 [docs/releases](docs/releases) 中提交与标签同名的英文 Markdown 文件，如 [v0.1.1.md](docs/releases/v0.1.1.md)。标题使用版本标签，正文和链接文字全部使用英文。
+- 对照上一正式版与本次标签的实际差异，开头用一两句概括用户收益。按需使用 What’s new、Improvements and fixes、Upgrade notes 等小节，写明新增功能、体验优化、修复及必要的兼容性或迁移操作。首版介绍核心功能，后续版本不重复通用产品介绍。
+- 不写测试报告、CI 状态、跑分、验收记录、内部实现过程或大段安装与校验命令。安装与使用细节链接到对应版本文档。
+- 发布前检查文案与实际界面、命令和链接一致，发布后回读 GitHub 正文。修订历史说明时同步更新对应文件，仅修改 Release 正文，保留标签、标题和附件。
+
 ## 远程协助安全
 
 - 每次桌面连接须由被控端核对身份并明确授权，30 秒未确认则拒绝。仅查看时禁止注入输入，断开或降权时释放按键。仅在进程内合成回环基准使用 `--auto-accept`。
