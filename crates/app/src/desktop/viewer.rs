@@ -36,6 +36,7 @@ impl Desktop {
         t: &SessionTelemetry,
         p: &Palette,
     ) {
+        let input_ready = ui.input(|i| self.ui.connection.allow_input(i));
         let lang = self.ui.language;
         ui.ctx().set_cursor_icon(CursorIcon::Default);
         let w = ui.max_rect().width();
@@ -304,7 +305,8 @@ impl Desktop {
                             ui.ctx().set_cursor_icon(CursorIcon::Grab);
                         }
                         let rect = video.paint(ui, &state.queue, self.ui.cas, &mut self.view);
-                        let forward = t.control
+                        let forward = input_ready
+                            && t.control
                             && !self.view.dragging
                             && self.view.waiting.is_none()
                             && active.display_id() == t.selected;
