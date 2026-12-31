@@ -216,7 +216,7 @@ impl Desktop {
         let overlay = if self.ui.panel == PanelKind::Diagnostics {
             let panel = Rect::from_min_size(
                 ui.max_rect().right_top() + vec2(-348., 52.),
-                vec2(336., 302.),
+                vec2(336., 376.),
             );
             Some(panel)
         } else if self.ui.panel == PanelKind::Quality {
@@ -369,7 +369,10 @@ impl Desktop {
                                 t.received_video as f32 / 1024.
                             ),
                             format!("接收码率 {:.0} kbps    RTT {rtt} ms", t.kbps),
-                            format!("编码 {:.2} ms    解码 {:.2} ms", t.encode_ms, t.decode_ms),
+                            format!(
+                                "远端编码器未知 · {:.2} ms   解码 {:.2} ms",
+                                t.encode_ms, t.decode_ms
+                            ),
                             format!(
                                 "渲染 {:.1} FPS    upload+submit {:.2} ms",
                                 self.render.fps, self.render.ms
@@ -388,14 +391,19 @@ impl Desktop {
                                 }
                             ),
                             format!("覆盖 overwritten {}", self.latest.overwritten_count()),
+                            format!("初始后端 {}", t.first_decoder),
+                            format!(
+                                "{} · 错误 {} · 重试 {}",
+                                t.decode_note, t.decode_errors, t.retries
+                            ),
                         ]
                         .iter()
                         .enumerate()
                         {
                             label(ui, 17., 57. + i as f32 * 26., line, 14., p.text);
                         }
-                        label(ui, 17., 274., "文字锐化增强 (CAS)", 14., p.text);
-                        if switch(ui, rect(ui, 274., 262., 44., 24.), "live_cas", self.ui.cas) {
+                        label(ui, 17., 332., "文字锐化增强 (CAS)", 14., p.text);
+                        if switch(ui, rect(ui, 274., 320., 44., 24.), "live_cas", self.ui.cas) {
                             self.ui.cas = !self.ui.cas;
                         }
                     } else {
