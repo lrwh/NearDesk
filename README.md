@@ -50,7 +50,7 @@ cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --w
   ```
 - **CLI 直接启动主控端（远程协助）**：
   ```bash
-  cargo run --release -p neardesk-app -- --mode client --relay-url http://127.0.0.1:3340 --ticket ra3:...
+  cargo run --release -p neardesk-app -- --mode client --relay-url http://127.0.0.1:3340
   ```
 
 桌面默认使用官方中继，传入 `--no-relay` 可限制为直连。基准默认仅直连，指定 `--relay-url` 时强制经过中继。详见[中继健康检查与 TLS 配置](deploy/iroh-relay/README.md)。

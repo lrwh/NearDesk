@@ -178,37 +178,131 @@ impl Desktop {
             }
         }
     }
+    fn recent_dial(&mut self, raw: String, ctx: &Context) {
+        if !self
+            .session
+            .as_ref()
+            .is_none_or(crate::session::ActiveSession::can_suspend)
+        {
+            self.ui.notify("请先结束当前连接或处理接入请求");
+            return;
+        }
+        self.opts.ticket = raw;
+        self.start(Mode::Client, ctx);
+    }
+    pub(super) fn history_action(&mut self, i: usize, action: Action, ctx: &Context) {
+        if self.ui.job.is_some() {
+            self.ui.notify("正在访问系统凭据库，请稍候");
+            return;
+        }
+        let e = &mut self.ui.history.entries[i];
+        if action == Action::Connect {
+            if let Some(raw) = e.ticket.clone().filter(|r| e.matches(r)) {
+                self.recent_dial(raw, ctx);
+                return;
+            }
+            if !e.saved {
+                self.ui.notify("请先复制对方的新码，点击粘贴更新");
+                return;
+            }
+        }
+        if !e.saved && matches!(action, Action::Remove | Action::Forget) {
+            self.clear_recent(i, action);
+            return;
+        }
+        let Some(id) = e.device.clone() else { return };
+        self.ui.job = Some(Job::start(id, action, e.ticket.clone()));
+        ctx.request_repaint();
+    }
+    fn clear_recent(&mut self, i: usize, action: Action) {
+        let e = &mut self.ui.history.entries[i];
+        if e.matches(&self.opts.ticket) {
+            self.opts.ticket.clear();
+        }
+        e.saved = false;
+        e.ticket = None;
+        if action == Action::Remove {
+            self.ui.history.entries.remove(i);
+        }
+        if self.ui.history.save().is_err() {
+            self.ui.notify("记录保存失败");
+        }
+    }
+    pub(super) fn poll_job(&mut self, ctx: &Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(job) = self.ui.job.take() else {
+            return;
+        };
+        let result = match job.result.try_recv() {
+            Err(TryRecvError::Empty) => {
+                self.ui.job = Some(job);
+                ctx.request_repaint_after(Duration::from_millis(80));
+                return;
+            }
+            Err(_) => Err(()),
+            Ok(value) => value,
+        };
+        let Some(i) = self
+            .ui
+            .history
+            .entries
+            .iter()
+            .position(|e| e.device.as_ref() == Some(&job.id))
+        else {
+            return;
+        };
+        match (job.action, result) {
+            (Action::Connect, Ok(Some(raw))) if self.ui.page == Page::History => {
+                self.recent_dial(raw, ctx)
+            }
+            (Action::Connect, Ok(_)) => (),
+            (Action::Store, Ok(_)) => {
+                self.ui.history.entries[i].saved = true;
+                if self.ui.history.save().is_err() {
+                    self.ui.notify("系统已记住，记录保存失败，请重试或忘记");
+                } else {
+                    self.ui.notify("已保存到系统凭据库");
+                }
+            }
+            (action, Ok(_)) => self.clear_recent(i, action),
+            (Action::Connect, Err(_)) => self.ui.notify("无法读取凭据，请复制新码并粘贴更新"),
+            (Action::Store, Err(_)) => self.ui.notify("系统保存失败，新码仅保留在内存中"),
+            (_, Err(_)) => self.ui.notify("无法删除系统凭据，已保留记录，请解锁后重试"),
+        }
+    }
     pub(super) fn history(&mut self, ui: &mut Ui, p: &Palette) {
         title(ui, 0., 16., "最近连接", 22., p.text);
         label(
             ui,
             0.,
             51.,
-            "仅记录成功连接的设备，重启后需要更新连接码",
+            if self.ui.job.is_some() {
+                "正在访问系统凭据库…"
+            } else {
+                "默认仅本次运行可用。记住后由系统凭据库保存，每次仍需对方确认。"
+            },
             13.,
             p.sub,
         );
         if self.ui.history.entries.is_empty() {
-            let r = ui.max_rect();
-            icon(ui, Icon::Clock, r.center() - vec2(0., 26.), 46., p.accent);
-            centered(ui, r.translate(vec2(0., 28.)), "暂无连接记录", 16., p.sub);
+            centered(ui, ui.max_rect(), "暂无连接记录", 16., p.sub);
             return;
         }
         let bounds = ui.max_rect();
         let mut list =
             ui.new_child(UiBuilder::new().max_rect(bounds.with_min_y(bounds.top() + 78.)));
-        let mut remove = None;
         let mut dirty = false;
-        let mut refill = None;
+        let mut request = None;
+        let mut update = None;
         ScrollArea::vertical().show(&mut list, |ui| {
             for (i, e) in self.ui.history.entries.iter_mut().enumerate() {
                 let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 98.), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 108.), Sense::hover());
                 let ui = &mut ui.new_child(UiBuilder::new().max_rect(r).id_salt(i));
                 let w = r.width();
                 fill(ui, r, 12., p.card);
                 let edit = ui.put(
-                    rect(ui, 15., 12., w - 180., 30.),
+                    rect(ui, 14., 10., w - 244., 30.),
                     TextEdit::singleline(&mut e.alias)
                         .hint_text("添加设备备注")
                         .char_limit(36)
@@ -218,48 +312,73 @@ impl Desktop {
                 label(
                     ui,
                     16.,
-                    65.,
-                    format!("ra3:…  节点 {}    ·    {}", e.fingerprint, e.timestamp),
+                    59.,
+                    format!(
+                        "节点 {} · {}",
+                        e.fingerprint,
+                        if e.saved {
+                            "已记住"
+                        } else if e.ticket.is_some() {
+                            "仅本次"
+                        } else {
+                            "需更新"
+                        }
+                    ),
                     13.,
                     p.sub,
                 );
-                if button(
-                    ui,
-                    rect(ui, w - 146., 15., 92., 32.),
-                    if e.ticket.is_some() {
-                        "回填"
-                    } else {
-                        "更新码"
-                    },
-                    BLUE,
-                ) {
-                    refill = Some(e.ticket.clone())
+                label(ui, 16., 84., &e.timestamp, 12., p.sub);
+                if button(ui, rect(ui, w - 219., 12., 94., 32.), "连接", BLUE) {
+                    request = Some((i, Action::Connect));
+                }
+                let update_rect = rect(ui, w - 114., 12., 102., 32.);
+                if hit(ui, update_rect, "update")
+                    .on_hover_text("从剪贴板读取同一设备的新码并连接")
+                    .clicked()
+                {
+                    update = Some(i);
+                }
+                centered(ui, update_rect, "粘贴更新并连", 13., p.accent);
+                if e.saved || e.ticket.is_some() {
+                    let b = rect(ui, w - 219., 57., 94., 32.);
+                    if hit(ui, b, "store").clicked() {
+                        request = Some((
+                            i,
+                            if e.saved {
+                                Action::Forget
+                            } else {
+                                Action::Store
+                            },
+                        ));
+                    }
+                    centered(ui, b, if e.saved { "忘记" } else { "记住" }, 14., p.accent);
                 }
                 if tool(
                     ui,
-                    rect(ui, w - 46., 15., 32., 32.),
-                    "删除记录",
+                    rect(ui, w - 78., 57., 32., 32.),
+                    "删除记录和凭据",
                     Icon::Trash,
                     RED,
                 ) {
-                    remove = Some(i)
+                    request = Some((i, Action::Remove));
                 }
             }
         });
-        if let Some(i) = remove {
-            self.ui.history.entries.remove(i);
-            dirty = true
-        }
         if dirty && self.ui.history.save().is_err() {
-            self.ui
-                .notify("无法保存记录，请检查目录权限或移除备注中的连接码")
+            self.ui.notify("保存失败，请检查权限或移除备注中的连接码");
         }
-        if let Some(ticket) = refill {
-            self.ui.page = Page::Home;
-            if ticket.is_none() {
-                self.ui.notify("请向对方索取新的连接码并粘贴")
+        if let Some((i, action)) = request {
+            self.history_action(i, action, ui.ctx());
+        }
+        if let Some(i) = update
+            && self.ui.job.is_none()
+        {
+            match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                Ok(raw) if self.ui.history.entries[i].matches(raw.trim()) => {
+                    self.recent_dial(raw, ui.ctx())
+                }
+                _ => self.ui.notify("连接码无效或设备不匹配，请重新复制"),
             }
-            self.opts.ticket = ticket.unwrap_or_default();
         }
     }
 }

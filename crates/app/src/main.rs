@@ -38,7 +38,10 @@ enum Mode {
 struct Options {
     #[arg(long)]
     mode: Option<Mode>,
-    #[arg(long, default_value = "")]
+    /// Read a private ticket from a pipe, never from command arguments.
+    #[arg(long)]
+    ticket_stdin: bool,
+    #[arg(skip)]
     ticket: String,
     /// Custom relay, e.g. http://127.0.0.1:3340. Otherwise use public relays.
     #[arg(long, conflicts_with = "no_relay")]
@@ -83,7 +86,20 @@ fn main() -> anyhow::Result<()> {
         // has no parent console, and debug builds may already have one.
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
-    let opts = Options::parse();
+    if std::env::args_os().any(|a| a.to_string_lossy().contains("ra3:")) {
+        anyhow::bail!("请在窗口中粘贴连接码或使用 --ticket-stdin");
+    }
+    let mut opts = Options::parse();
+    if opts.ticket_stdin {
+        use std::io::{IsTerminal, Read};
+        let stdin = std::io::stdin();
+        anyhow::ensure!(!stdin.is_terminal(), "请通过管道输入连接码");
+        stdin.take(16387).read_to_string(&mut opts.ticket)?;
+        anyhow::ensure!(
+            neardesk_protocol::ConnectionTicket::decode_string(opts.ticket.trim()).is_ok(),
+            "连接码无效"
+        );
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             std::env::var("RUST_LOG")
