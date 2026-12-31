@@ -368,20 +368,7 @@ impl Codec {
         ]);
         c
     }
-    fn expand(&mut self, data: &[u8], size: usize) -> Option<Vec<u8>> {
-        // An AUD ends this AU in the parser. A local filler NAL spans FFmpeg's
-        // 32 KiB AVIO read buffer, so no future video frame is needed at idle.
-        let mut bytes = Vec::with_capacity(data.len() + 32800);
-        bytes.extend_from_slice(data);
-        bytes.extend_from_slice(match self.profile.0 {
-            CodecKind::Hevc => &[0, 0, 1, 70, 1, 0x50, 0, 0, 1, 76, 1],
-            CodecKind::H264 => &[0, 0, 1, 9, 0xf0, 0, 0, 1, 12],
-        });
-        bytes.resize(bytes.len() + 32768, 255);
-        bytes.push(128);
-        if self.pipe.is_some() {
-            return Pipe::exchange(&mut self.pipe, bytes.into());
-        }
+    fn decoder_command(&self) -> Command {
         let (codec, pix) = self.format();
         let mut c = self.command();
         c.args([
@@ -411,10 +398,15 @@ impl Codec {
             ]);
         }
         c.args(["-f", codec, "-i", "pipe:0"]);
-        if !accel.is_empty() {
-            c.args(["-vf", &format!("hwdownload,format={pix}")]);
-        }
+        let crop = format!("crop={}:{}:0:0", self.cfg.width, self.cfg.height);
+        let filter = if !accel.is_empty() {
+            format!("hwdownload,format={pix},{crop}")
+        } else {
+            format!("format={pix},{crop}")
+        };
         c.args([
+            "-vf",
+            &filter,
             "-threads",
             "1",
             "-pix_fmt",
@@ -425,6 +417,23 @@ impl Codec {
             "rawvideo",
             "pipe:1",
         ]);
+        c
+    }
+    fn expand(&mut self, data: &[u8], size: usize) -> Option<Vec<u8>> {
+        // An AUD ends this AU in the parser. A local filler NAL spans FFmpeg's
+        // 32 KiB AVIO read buffer, so no future video frame is needed at idle.
+        let mut bytes = Vec::with_capacity(data.len() + 32800);
+        bytes.extend_from_slice(data);
+        bytes.extend_from_slice(match self.profile.0 {
+            CodecKind::Hevc => &[0, 0, 1, 70, 1, 0x50, 0, 0, 1, 76, 1],
+            CodecKind::H264 => &[0, 0, 1, 9, 0xf0, 0, 0, 1, 12],
+        });
+        bytes.resize(bytes.len() + 32768, 255);
+        bytes.push(128);
+        if self.pipe.is_some() {
+            return Pipe::exchange(&mut self.pipe, bytes.into());
+        }
+        let c = self.decoder_command();
         self.pipe = Some(Pipe::start(c, Some(size))?);
         Pipe::exchange(&mut self.pipe, bytes.into())
     }
@@ -527,15 +536,80 @@ impl VideoDecoder for Codec {
     }
 }
 
-fn verified(profile: Profile, device: Device, cfg: EncoderConfig) -> bool {
+fn matches_stream_probe(output: &str, width: u32, height: u32, expected_pix: &str) -> bool {
+    let mut got_width = None;
+    let mut got_height = None;
+    let mut got_pix = None;
+    for line in output.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "width" if got_width.is_none() => got_width = value.parse::<u32>().ok(),
+            "height" if got_height.is_none() => got_height = value.parse::<u32>().ok(),
+            "pix_fmt" if got_pix.is_none() => got_pix = Some(value),
+            _ => {}
+        }
+    }
+    got_width == Some(width) && got_height == Some(height) && got_pix == Some(expected_pix)
+}
+
+fn solid_bgra_frame(w: u32, h: u32, bgra: [u8; 4]) -> std::sync::Arc<Vec<u8>> {
+    let pixels = (w as usize) * (h as usize);
+    let mut buf = Vec::with_capacity(pixels * 4);
+    for _ in 0..pixels {
+        buf.extend_from_slice(&bgra);
+    }
+    buf.into()
+}
+
+fn mean_u8(slice: &[u8]) -> u32 {
+    if slice.is_empty() {
+        return 0;
+    }
+    let sum: u64 = slice.iter().map(|&b| u64::from(b)).sum();
+    (sum / slice.len() as u64) as u32
+}
+
+fn probe_frame_aligned(raw: &[u8], w: u32, h: u32, planar: bool, bright: bool) -> bool {
+    let (w, h) = (w as usize, h as usize);
+    let n = w * h;
+    let expected_len = if planar { n * 3 } else { n * 3 / 2 };
+    if raw.len() != expected_len || w == 0 || h == 0 {
+        return false;
+    }
+    let top_y = mean_u8(&raw[..w]);
+    let bottom_y = mean_u8(&raw[n - w..n]);
+    let chroma = mean_u8(&raw[n..]);
+    let luma_ok = if bright {
+        top_y >= 170 && bottom_y >= 170
+    } else {
+        top_y <= 80 && bottom_y <= 80
+    };
+    luma_ok && (96..=160).contains(&chroma)
+}
+
+pub(super) fn verified(profile: Profile, device: Device, cfg: EncoderConfig) -> bool {
+    let dark = solid_bgra_frame(cfg.width, cfg.height, [16, 16, 16, 255]);
+    let bright = solid_bgra_frame(cfg.width, cfg.height, [235, 235, 235, 255]);
+    verified_with_frames(profile, device, cfg, &dark, &bright)
+}
+
+fn verified_with_frames(
+    profile: Profile,
+    device: Device,
+    cfg: EncoderConfig,
+    dark: &std::sync::Arc<Vec<u8>>,
+    bright: &std::sync::Arc<Vec<u8>>,
+) -> bool {
     let mut c = Codec::new(profile, device, cfg);
-    let n = (cfg.width * cfg.height) as usize;
+    let n = (cfg.width as usize) * (cfg.height as usize);
     let planar = profile.1 == PixelFormat::Yuv444;
-    let raw = vec![128; if planar { n * 3 } else { n * 3 / 2 }];
-    let Some(data) = c.compress(vec![128; n * 4].into()) else {
+    let raw_len = if planar { n * 3 } else { n * 3 / 2 };
+    let Some(pkt0) = c.compress(dark.clone()) else {
         return false;
     };
-    c.pipe = None;
     let mut probe = Command::new(resolve_binary("ffprobe"));
     probe.args([
         "-v",
@@ -543,19 +617,40 @@ fn verified(profile: Profile, device: Device, cfg: EncoderConfig) -> bool {
         "-f",
         c.format().0,
         "-show_entries",
-        "stream=pix_fmt",
+        "stream=width,height,pix_fmt",
         "-of",
-        "csv=p=0",
+        "default=noprint_wrappers=1",
         "pipe:0",
     ]);
-    let Some(fmt) = run(probe, &data, 64) else {
+    let Some(info) = run(probe, &pkt0, 256) else {
         return false;
     };
     let expected = if planar { "yuv444p" } else { "yuv420p" };
-    String::from_utf8_lossy(&fmt).trim() == expected && c.expand(&data, raw.len()).is_some()
+    if !matches_stream_probe(
+        &String::from_utf8_lossy(&info),
+        cfg.width,
+        cfg.height,
+        expected,
+    ) {
+        return false;
+    }
+    let Some(pkt1) = c.compress(bright.clone()) else {
+        return false;
+    };
+    c.pipe = None;
+    let Some(raw0) = c.expand(&pkt0, raw_len) else {
+        return false;
+    };
+    let Some(raw1) = c.expand(&pkt1, raw_len) else {
+        return false;
+    };
+    probe_frame_aligned(&raw0, cfg.width, cfg.height, planar, false)
+        && probe_frame_aligned(&raw1, cfg.width, cfg.height, planar, true)
 }
 pub(super) fn probe(w: u32, h: u32) -> Vec<(Profile, Device)> {
     let cfg = EncoderConfig::low_latency_default(w, h);
+    let dark = solid_bgra_frame(cfg.width, cfg.height, [16, 16, 16, 255]);
+    let bright = solid_bgra_frame(cfg.width, cfg.height, [235, 235, 235, 255]);
     let devices = if crate::setting!("HW").as_deref() == Ok("reference") {
         vec![Device::Reference]
     } else if cfg!(target_os = "macos") {
@@ -582,17 +677,28 @@ pub(super) fn probe(w: u32, h: u32) -> Vec<(Profile, Device)> {
         }
         list
     };
-    neardesk_protocol::handshake::PROFILES
-        .into_iter()
-        .filter_map(|profile| {
-            let device = devices
-                .iter()
-                .copied()
-                .find(|&d| verified(profile, d, cfg))?;
-            tracing::info!(?device, ?profile, "verified video profile");
-            Some((profile, device))
-        })
-        .collect()
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = neardesk_protocol::handshake::PROFILES
+            .into_iter()
+            .map(|profile| {
+                let devices = &devices;
+                let dark = &dark;
+                let bright = &bright;
+                scope.spawn(move || {
+                    let device = devices
+                        .iter()
+                        .copied()
+                        .find(|&d| verified_with_frames(profile, d, cfg, dark, bright))?;
+                    tracing::info!(?device, ?profile, "verified video profile");
+                    Some((profile, device))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    })
 }
 
 #[test]
@@ -783,5 +889,356 @@ fn videotoolbox_low_latency_arguments() {
             assert!(args.windows(2).any(|a| a == pair), "{pair:?}");
         }
         assert_eq!(codec.backend(), "FFmpeg VideoToolbox");
+    }
+}
+
+#[test]
+fn ffprobe_stream_matches_exact_dimensions_and_rejects_padding() {
+    assert!(matches_stream_probe(
+        "width=1920\nheight=1080\npix_fmt=yuv420p\n",
+        1920,
+        1080,
+        "yuv420p"
+    ));
+    assert!(matches_stream_probe(
+        "pix_fmt=yuv444p\nheight=1200\nwidth=1848\n",
+        1848,
+        1200,
+        "yuv444p"
+    ));
+    // AMD hevc_vaapi pads 1080 -> 1088 and 1848 -> 1856 without conformance crop.
+    assert!(!matches_stream_probe(
+        "width=1920\nheight=1088\npix_fmt=yuv420p\n",
+        1920,
+        1080,
+        "yuv420p"
+    ));
+    assert!(!matches_stream_probe(
+        "width=1856\nheight=1200\npix_fmt=yuv420p\n",
+        1848,
+        1200,
+        "yuv420p"
+    ));
+    assert!(!matches_stream_probe(
+        "width=1920\nheight=1080\npix_fmt=yuv444p\n",
+        1920,
+        1080,
+        "yuv420p"
+    ));
+    assert!(!matches_stream_probe(
+        "width=1920\npix_fmt=yuv420p\n",
+        1920,
+        1080,
+        "yuv420p"
+    ));
+    assert!(!matches_stream_probe("", 1920, 1080, "yuv420p"));
+}
+
+#[test]
+fn probe_frame_alignment_catches_cross_frame_shift() {
+    let (w, h) = (1920u32, 1080u32);
+    let n = (w * h) as usize;
+    let nv12_len = n * 3 / 2;
+
+    let mut dark = vec![29u8; nv12_len];
+    dark[n..].fill(128);
+    let mut bright = vec![219u8; nv12_len];
+    bright[n..].fill(128);
+
+    assert!(probe_frame_aligned(&dark, w, h, false, false));
+    assert!(probe_frame_aligned(&bright, w, h, false, true));
+    assert!(!probe_frame_aligned(
+        &bright[..nv12_len - 1],
+        w,
+        h,
+        false,
+        true
+    ));
+
+    // Simulate 1920x1088 rawvideo (23,040 trailing chroma bytes from frame 0
+    // leaking into the top rows of frame 1's Y plane).
+    let shift = 1920 * 8 * 3 / 2;
+    let mut shifted_bright = Vec::with_capacity(nv12_len);
+    shifted_bright.resize(shift, 128);
+    shifted_bright.extend_from_slice(&bright[..nv12_len - shift]);
+    assert!(!probe_frame_aligned(&shifted_bright, w, h, false, true));
+}
+
+#[test]
+fn decoder_command_enforces_crop_for_all_backends() {
+    let cases = [
+        (Device::Apple, Some(("videotoolbox", "videotoolbox_vld"))),
+        (Device::Nvidia, Some(("cuda", "cuda"))),
+        (Device::Vaapi(129), Some(("vaapi", "vaapi"))),
+        (Device::Reference, None),
+    ];
+    for (device, hwaccel) in cases {
+        for (codec, pix_fmt, expected_codec, expected_pix) in [
+            (CodecKind::Hevc, PixelFormat::Nv12, "hevc", "nv12"),
+            (CodecKind::H264, PixelFormat::Nv12, "h264", "nv12"),
+            (CodecKind::Hevc, PixelFormat::Yuv444, "hevc", "yuv444p"),
+            (CodecKind::H264, PixelFormat::Yuv444, "h264", "yuv444p"),
+        ] {
+            for (w, h) in [(1920, 1080), (1848, 1200)] {
+                let cfg = EncoderConfig::low_latency_default(w, h);
+                let dec = Codec::new((codec, pix_fmt), device, cfg);
+                let cmd = dec.decoder_command();
+                let args = cmd
+                    .get_args()
+                    .map(|a| a.to_str().unwrap())
+                    .collect::<Vec<_>>();
+                let expected_vf = if hwaccel.is_some() {
+                    format!("hwdownload,format={expected_pix},crop={w}:{h}:0:0")
+                } else {
+                    format!("format={expected_pix},crop={w}:{h}:0:0")
+                };
+                for pair in [
+                    ["-f", expected_codec],
+                    ["-vf", expected_vf.as_str()],
+                    ["-pix_fmt", expected_pix],
+                    ["-flush_packets", "1"],
+                    ["-f", "rawvideo"],
+                ] {
+                    assert!(
+                        args.windows(2).any(|a| a == pair),
+                        "missing {pair:?} for {device:?} {codec:?}/{pix_fmt:?} {w}x{h}: {args:?}"
+                    );
+                }
+                if let Some((accel, out_fmt)) = hwaccel {
+                    assert!(args.windows(2).any(|a| a == ["-hwaccel", accel]));
+                    assert!(
+                        args.windows(2)
+                            .any(|a| a == ["-hwaccel_output_format", out_fmt])
+                    );
+                } else {
+                    assert!(!args.contains(&"-hwaccel"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires VAAPI on renderD129"]
+fn vaapi_1080p_and_1848x1200_probe_and_alignment() {
+    for (w, h) in [(1920, 1080), (1848, 1200)] {
+        let cfg = EncoderConfig::low_latency_default(w, h);
+        // AMD renderD129 pads HEVC to 1920x1088 and 1856x1200 -> must be rejected!
+        assert!(
+            !verified(
+                (CodecKind::Hevc, PixelFormat::Nv12),
+                Device::Vaapi(129),
+                cfg
+            ),
+            "hevc_vaapi must be rejected when output dimensions are padded at {w}x{h}"
+        );
+        // h264_vaapi preserves exact dimensions -> must pass 2-frame verification!
+        assert!(
+            verified(
+                (CodecKind::H264, PixelFormat::Nv12),
+                Device::Vaapi(129),
+                cfg
+            ),
+            "h264_vaapi should pass 2-frame verification at {w}x{h}"
+        );
+
+        let registry = Registry::probe(w, h);
+        let caps = registry.capabilities();
+        assert!(
+            !caps
+                .profiles
+                .contains(&(CodecKind::Hevc, PixelFormat::Nv12)),
+            "registry must not advertise padded hevc_vaapi at {w}x{h}"
+        );
+        assert_eq!(
+            registry
+                .decoder((CodecKind::H264, PixelFormat::Nv12), cfg)
+                .unwrap()
+                .backend(),
+            "OpenH264"
+        );
+
+        // Even if a remote peer sends a padded hevc_vaapi bitstream (1920x1088 or 1856x1200),
+        // the decoder crop filter keeps 10 consecutive alternating frames aligned with zero drift.
+        let mut raw_hevc_enc = Codec::new(
+            (CodecKind::Hevc, PixelFormat::Nv12),
+            Device::Vaapi(129),
+            cfg,
+        );
+        let mut cropped_hevc_dec = Codec::new(
+            (CodecKind::Hevc, PixelFormat::Nv12),
+            Device::Vaapi(129),
+            cfg,
+        );
+        let dark_bgra = solid_bgra_frame(w, h, [16, 16, 16, 255]);
+        let bright_bgra = solid_bgra_frame(w, h, [235, 235, 235, 255]);
+        let n = (w * h) as usize;
+        for i in 0..10u64 {
+            let bright = i % 2 == 1;
+            let frame = CapturedFrame {
+                width: w,
+                height: h,
+                stride: w as usize * 4,
+                timestamp_us: i * 16_667,
+                changed: true,
+                pixel_format: PixelFormat::Bgra,
+                data: if bright {
+                    bright_bgra.clone()
+                } else {
+                    dark_bgra.clone()
+                },
+            };
+            let pkt = raw_hevc_enc.encode(&frame).unwrap().unwrap();
+            let decoded = cropped_hevc_dec.decode(&pkt).unwrap().unwrap();
+            assert_eq!((decoded.width, decoded.height), (w, h));
+            assert_eq!(decoded.y_plane.len(), n);
+            assert_eq!(decoded.uv_plane.len(), n / 2);
+            let top_y = mean_u8(&decoded.y_plane[..w as usize]);
+            let bot_y = mean_u8(&decoded.y_plane[n - w as usize..n]);
+            let chroma = mean_u8(&decoded.uv_plane);
+            if bright {
+                assert!(
+                    top_y >= 170 && bot_y >= 170,
+                    "frame {i} bright drift: top={top_y} bot={bot_y}"
+                );
+            } else {
+                assert!(
+                    top_y <= 80 && bot_y <= 80,
+                    "frame {i} dark drift: top={top_y} bot={bot_y}"
+                );
+            }
+            assert!(
+                (96..=160).contains(&chroma),
+                "frame {i} chroma drift: {chroma}"
+            );
+        }
+        eprintln!(
+            "{w}x{h}: hevc_vaapi rejected by probe; h264_vaapi verified; 10-frame cropped HEVC decode zero-drift ok"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires VAAPI on renderD129"]
+fn benchmark_vaapi_vs_openh264() {
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+    fn pct(mut v: Vec<f64>, p: f64) -> f64 {
+        v.sort_by(f64::total_cmp);
+        let idx = ((p / 100.0) * ((v.len() - 1) as f64)).round() as usize;
+        v[idx.min(v.len() - 1)]
+    }
+    for (w, h) in [(1920, 1080), (1848, 1200)] {
+        let cfg = EncoderConfig::low_latency_default(w, h);
+        let mut cap = SyntheticCapturer::new(w, h);
+        let frames: Vec<_> = (0..60).map(|_| cap.capture_frame().unwrap()).collect();
+
+        // 1. OpenH264 encode + OpenH264 decode
+        let mut sw_enc = OpenH264Encoder::new(cfg).unwrap();
+        let mut sw_dec = OpenH264Decoder::new(cfg.color_space).unwrap();
+        let mut sw_pkts = Vec::with_capacity(60);
+        let (mut enc_ms, mut dec_ms) = (vec![], vec![]);
+        for (i, f) in frames.iter().enumerate() {
+            let t = Instant::now();
+            let pkt = sw_enc.encode(f).unwrap().unwrap();
+            let e = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let out = sw_dec.decode(&pkt).unwrap().unwrap();
+            let d = t.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!((out.width, out.height), (w, h));
+            if i > 0 {
+                enc_ms.push(e);
+                dec_ms.push(d);
+            }
+            sw_pkts.push(pkt);
+        }
+        eprintln!(
+            "{w}x{h} OpenH264:               enc p50={:.2}ms p95={:.2}ms | dec p50={:.2}ms p95={:.2}ms",
+            pct(enc_ms.clone(), 50.0),
+            pct(enc_ms, 95.0),
+            pct(dec_ms.clone(), 50.0),
+            pct(dec_ms, 95.0),
+        );
+
+        // 2. VAAPI H.264 decode of OpenH264 stream (client receiving H.264 NV12)
+        let mut va_h264_dec = Codec::new(
+            (CodecKind::H264, PixelFormat::Nv12),
+            Device::Vaapi(129),
+            cfg,
+        );
+        let mut va_dec_ms = vec![];
+        for (i, pkt) in sw_pkts.iter().enumerate() {
+            let t = Instant::now();
+            let out = va_h264_dec.decode(pkt).unwrap().unwrap();
+            let d = t.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!((out.width, out.height), (w, h));
+            if i > 0 {
+                va_dec_ms.push(d);
+            }
+        }
+        eprintln!(
+            "{w}x{h} VAAPI(129) H264 dec:    dec p50={:.2}ms p95={:.2}ms (OpenH264 stream)",
+            pct(va_dec_ms.clone(), 50.0),
+            pct(va_dec_ms, 95.0),
+        );
+
+        // 3. VAAPI H.264 encode + OpenH264 decode & VAAPI decode
+        let mut va_h264_enc = Codec::new(
+            (CodecKind::H264, PixelFormat::Nv12),
+            Device::Vaapi(129),
+            cfg,
+        );
+        let mut sw_dec2 = OpenH264Decoder::new(cfg.color_space).unwrap();
+        let mut va_h264_dec2 = Codec::new(
+            (CodecKind::H264, PixelFormat::Nv12),
+            Device::Vaapi(129),
+            cfg,
+        );
+        let (mut va_enc_ms, mut sw_d2_ms, mut va_d2_ms) = (vec![], vec![], vec![]);
+        for (i, f) in frames.iter().enumerate() {
+            let t = Instant::now();
+            let pkt = va_h264_enc.encode(f).unwrap().unwrap();
+            let e = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let _ = sw_dec2.decode(&pkt).unwrap().unwrap();
+            let ds = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let _ = va_h264_dec2.decode(&pkt).unwrap().unwrap();
+            let dv = t.elapsed().as_secs_f64() * 1000.0;
+            if i > 0 {
+                va_enc_ms.push(e);
+                sw_d2_ms.push(ds);
+                va_d2_ms.push(dv);
+            }
+        }
+        eprintln!(
+            "{w}x{h} VAAPI(129) H264 enc:    enc p50={:.2}ms p95={:.2}ms | sw_dec p50={:.2}ms p95={:.2}ms | va_dec p50={:.2}ms p95={:.2}ms",
+            pct(va_enc_ms.clone(), 50.0),
+            pct(va_enc_ms, 95.0),
+            pct(sw_d2_ms.clone(), 50.0),
+            pct(sw_d2_ms, 95.0),
+            pct(va_d2_ms.clone(), 50.0),
+            pct(va_d2_ms, 95.0),
+        );
+
+        // 4. VAAPI HEVC encode only (timing)
+        let mut va_hevc_enc = Codec::new(
+            (CodecKind::Hevc, PixelFormat::Nv12),
+            Device::Vaapi(129),
+            cfg,
+        );
+        let mut hevc_enc_ms = vec![];
+        for (i, f) in frames.iter().enumerate() {
+            let t = Instant::now();
+            let _ = va_hevc_enc.encode(f).unwrap().unwrap();
+            let e = t.elapsed().as_secs_f64() * 1000.0;
+            if i > 0 {
+                hevc_enc_ms.push(e);
+            }
+        }
+        eprintln!(
+            "{w}x{h} VAAPI(129) HEVC enc:    enc p50={:.2}ms p95={:.2}ms",
+            pct(hevc_enc_ms.clone(), 50.0),
+            pct(hevc_enc_ms, 95.0),
+        );
     }
 }

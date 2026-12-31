@@ -13,7 +13,7 @@ use neardesk_protocol::{
     KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader, negotiate_session,
 };
 use neardesk_transport::{ConnectionPathKind, RelaySelection, TransportConfig, TransportEndpoint};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::{mpsc, watch};
 
 use crate::latest_frame::LatestFrameSlot;
@@ -627,6 +627,32 @@ async fn reject_handshake(tx: &mut neardesk_transport::ControlSender, reason: &s
     .await;
 }
 
+fn probe_dimensions(
+    display_width: u32,
+    display_height: u32,
+    peer_max_width: u32,
+    peer_max_height: u32,
+) -> (u32, u32) {
+    if display_width == 0 || display_height == 0 {
+        return (16, 16);
+    }
+    let max_w = peer_max_width.clamp(16, 3840);
+    let max_h = peer_max_height.clamp(16, 2160);
+    let scale = (f64::from(max_w) / f64::from(display_width))
+        .min(f64::from(max_h) / f64::from(display_height))
+        .min(1.);
+    let width = ((f64::from(display_width) * scale).round() as u32 & !1).max(16);
+    let height = ((f64::from(display_height) * scale).round() as u32 & !1).max(16);
+    (width, height)
+}
+
+fn client_probe_dimensions(quality: Quality) -> (u32, u32) {
+    let (max_w, max_h, _) = quality.limits();
+    // Non-16-aligned in both width and height (648 % 16 == 8, 360 % 16 == 8) so
+    // connect-time probing stays fast while catching padded hardware outputs.
+    (max_w.min(648), max_h.min(360))
+}
+
 fn valid_quality(w: u32, h: u32, kbps: u32) -> bool {
     (64..=3840).contains(&w) && (64..=2160).contains(&h) && (250..=50000).contains(&kbps)
 }
@@ -709,10 +735,9 @@ async fn run_host_peer_loop(
                 )?
             };
         let d = cap.selected_display();
-        let registry = Registry::probe(
-            d.width.min(peer.max_width.clamp(16, 3840)) & !1,
-            d.height.min(peer.max_height.clamp(16, 2160)) & !1,
-        );
+        let (probe_w, probe_h) =
+            probe_dimensions(d.width, d.height, peer.max_width, peer.max_height);
+        let registry = Registry::probe(probe_w, probe_h);
         Ok::<_, anyhow::Error>((cap, registry))
     })
     .await??;
@@ -1040,37 +1065,53 @@ async fn run_host_peer_loop(
             {
                 next_cfg.width = params.width;
                 next_cfg.height = params.height;
-                let factory = if software_active {
-                    Registry::default()
-                } else {
-                    registry.clone()
-                };
-                // Preflight the actual target dimensions before touching the old capture.
+                let current_registry = registry.clone();
+                // Verify the active profile at the switched dimensions before touching the old capture.
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut candidate = factory.encoder(profile, next_cfg)?;
-                    // A scaled dimension may be below the synthetic desktop's 64 px minimum.
-                    let stride = next_cfg.width as usize * 4;
-                    let probe = neardesk_capture::CapturedFrame {
-                        width: next_cfg.width,
-                        height: next_cfg.height,
-                        stride,
-                        timestamp_us: 0,
-                        changed: true,
-                        pixel_format: PixelFormat::Bgra,
-                        data: Arc::new(vec![0; stride * next_cfg.height as usize]),
+                    let (next_registry, next_profile, next_sw) = if software_active {
+                        (Registry::default(), SOFTWARE, true)
+                    } else if current_registry.verify_profile(
+                        profile,
+                        next_cfg.width,
+                        next_cfg.height,
+                    ) {
+                        (current_registry, profile, false)
+                    } else {
+                        tracing::warn!(
+                            ?profile,
+                            width = next_cfg.width,
+                            height = next_cfg.height,
+                            "hardware profile unavailable at switched resolution; falling back to OpenH264"
+                        );
+                        (Registry::default(), SOFTWARE, true)
                     };
-                    anyhow::ensure!(
-                        candidate
-                            .encode(&probe)?
-                            .is_some_and(|frame| frame.is_keyframe),
-                        "missing switch IDR"
-                    );
-                    factory
-                        .encoder(profile, next_cfg)
-                        .map_err(anyhow::Error::from)
+                    let mut candidate_cfg = next_cfg;
+                    candidate_cfg.pixel_format = next_profile.1;
+                    if next_sw {
+                        let mut candidate = next_registry.encoder(next_profile, candidate_cfg)?;
+                        // A scaled dimension may be below the synthetic desktop's 64 px minimum.
+                        let stride = candidate_cfg.width as usize * 4;
+                        let probe = neardesk_capture::CapturedFrame {
+                            width: candidate_cfg.width,
+                            height: candidate_cfg.height,
+                            stride,
+                            timestamp_us: 0,
+                            changed: true,
+                            pixel_format: PixelFormat::Bgra,
+                            data: Arc::new(vec![0; stride * candidate_cfg.height as usize]),
+                        };
+                        anyhow::ensure!(
+                            candidate
+                                .encode(&probe)?
+                                .is_some_and(|frame| frame.is_keyframe),
+                            "missing switch IDR"
+                        );
+                    }
+                    let fresh = next_registry.encoder(next_profile, candidate_cfg)?;
+                    Ok::<_, anyhow::Error>((fresh, next_profile, next_sw, candidate_cfg))
                 })
                 .await;
-                let Ok(Ok(new_encoder)) = result else {
+                let Ok(Ok((new_encoder, next_profile, next_sw, candidate_cfg))) = result else {
                     tracing::warn!(id, "display encoder probe failed; keeping old display");
                     continue;
                 };
@@ -1088,11 +1129,13 @@ async fn run_host_peer_loop(
                 gate = Activity::default();
                 req = candidate_req;
                 if quality_change {
-                    abr = Abr::new(next_cfg.bitrate_bps);
+                    abr = Abr::new(candidate_cfg.bitrate_bps);
                 }
                 bitrate = None;
                 negotiated = params;
-                enc_cfg = next_cfg;
+                profile = next_profile;
+                software_active = next_sw;
+                enc_cfg = candidate_cfg;
                 encoder = new_encoder;
                 geometry.send_replace((id, geometry_for(capturer.input_bounds())));
                 pli_flag.store(true, Ordering::Release);
@@ -1101,6 +1144,8 @@ async fn run_host_peer_loop(
                     t.selected = id;
                     t.width = negotiated.width;
                     t.height = negotiated.height;
+                    t.codec = profile.0;
+                    t.pixel_format = profile.1;
                 }
                 updates
                     .send(ControlMessage::Displays {
@@ -1255,6 +1300,7 @@ pub fn start_client_session(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let recovery_tx = control_tx.clone();
+    let ingress_pli_tx = control_tx.clone();
     let preferences = control_tx.clone();
     let tel_clone = Arc::clone(&telemetry);
     let client_loop = async move {
@@ -1313,9 +1359,10 @@ pub fn start_client_session(
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
             _=endpoint.wait_discovery()=>{}
         }
+        let (probe_w, probe_h) = client_probe_dimensions(opts.quality);
         let registry = tokio::select! {
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
-            result=tokio::task::spawn_blocking(|| Registry::probe(1280, 720))=>result.unwrap_or_default(),
+            result=tokio::task::spawn_blocking(move || Registry::probe(probe_w, probe_h))=>result.unwrap_or_default(),
         };
         let missing_relay = ticket.relay_urls.is_empty()
             && !matches!(
@@ -1542,7 +1589,7 @@ pub fn start_client_session(
             }
         };
 
-        let (queue, packets) = mpsc::channel::<neardesk_transport::ReceivedVideoFrame>(2);
+        let (mut queue, packets) = decode_queue(DECODE_QUEUE_CAPACITY, DECODE_QUEUE_GRACE);
         let metrics = tel_clone.clone();
         let repaint = on_repaint.clone();
         let worker = tokio::task::spawn_blocking(move || {
@@ -1599,24 +1646,24 @@ pub fn start_client_session(
             }
             frames += 1;
             bytes += pkt.payload.len();
-            match queue.try_send(pkt) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                Err(mpsc::error::TrySendError::Full(p)) => {
-                    // A short burst need not break the whole prediction chain.
-                    // Never discard an IDR, but cancellation must win even then.
-                    tokio::select! {
-                        biased;
-                        _=shutdown_rx.changed()=>break,
-                        slot=queue.reserve()=>match slot{
-                            Ok(slot)=>slot.send(p),
-                            Err(_)=>break,
-                        },
-                        _=tokio::time::sleep(Duration::from_millis(8)), if !p.header.is_keyframe=>{
-                            tel_clone.lock().skipped+=1;
-                        }
+            match queue.enqueue(pkt, &mut shutdown_rx).await {
+                EnqueueOutcome::Enqueued { skipped } => {
+                    if skipped > 0 {
+                        tel_clone.lock().skipped += skipped;
                     }
                 }
+                EnqueueOutcome::Skipped {
+                    skipped,
+                    request_pli,
+                } => {
+                    tel_clone.lock().skipped += skipped;
+                    if request_pli {
+                        let _ = ingress_pli_tx.send(ControlMessage::RequestKeyframe {
+                            reason: KeyframeReason::PacketLoss,
+                        });
+                    }
+                }
+                EnqueueOutcome::Closed | EnqueueOutcome::Shutdown => break,
             }
         }
         drop(queue);
@@ -1662,6 +1709,176 @@ fn encode_with_fallback(
 }
 
 const SOFTWARE: (CodecKind, PixelFormat) = (CodecKind::H264, PixelFormat::Nv12);
+const DECODE_QUEUE_CAPACITY: usize = 4;
+const DECODE_QUEUE_GRACE: Duration = Duration::from_millis(64);
+const DECODE_QUEUE_PLI_COOLDOWN: Duration = Duration::from_millis(500);
+
+#[derive(Debug, PartialEq, Eq)]
+enum EnqueueOutcome {
+    Enqueued { skipped: u64 },
+    Skipped { skipped: u64, request_pli: bool },
+    Closed,
+    Shutdown,
+}
+
+struct DecodeQueueInner {
+    frames: std::collections::VecDeque<neardesk_transport::ReceivedVideoFrame>,
+    closed: bool,
+}
+
+struct DecodeQueueShared {
+    inner: Mutex<DecodeQueueInner>,
+    space: tokio::sync::Notify,
+    item: Condvar,
+    capacity: usize,
+}
+
+struct DecodeQueueSender {
+    shared: Arc<DecodeQueueShared>,
+    grace: Duration,
+    awaiting_keyframe: bool,
+    last_pli: Option<Instant>,
+}
+
+struct DecodeQueueReceiver {
+    shared: Arc<DecodeQueueShared>,
+}
+
+fn decode_queue(capacity: usize, grace: Duration) -> (DecodeQueueSender, DecodeQueueReceiver) {
+    let shared = Arc::new(DecodeQueueShared {
+        inner: Mutex::new(DecodeQueueInner {
+            frames: std::collections::VecDeque::with_capacity(capacity.max(1)),
+            closed: false,
+        }),
+        space: tokio::sync::Notify::new(),
+        item: Condvar::new(),
+        capacity: capacity.max(1),
+    });
+    (
+        DecodeQueueSender {
+            shared: Arc::clone(&shared),
+            grace,
+            awaiting_keyframe: false,
+            last_pli: None,
+        },
+        DecodeQueueReceiver { shared },
+    )
+}
+
+impl Drop for DecodeQueueSender {
+    fn drop(&mut self) {
+        self.shared.inner.lock().closed = true;
+        self.shared.item.notify_all();
+    }
+}
+
+impl Drop for DecodeQueueReceiver {
+    fn drop(&mut self) {
+        self.shared.inner.lock().closed = true;
+        self.shared.space.notify_waiters();
+    }
+}
+
+impl DecodeQueueReceiver {
+    fn recv_blocking(&self) -> Option<neardesk_transport::ReceivedVideoFrame> {
+        let mut inner = self.shared.inner.lock();
+        loop {
+            if let Some(frame) = inner.frames.pop_front() {
+                drop(inner);
+                self.shared.space.notify_one();
+                return Some(frame);
+            }
+            if inner.closed {
+                return None;
+            }
+            self.shared.item.wait(&mut inner);
+        }
+    }
+}
+
+impl DecodeQueueSender {
+    fn request_pli_if_due(&mut self, now: Instant) -> bool {
+        if self
+            .last_pli
+            .is_some_and(|t| now.duration_since(t) < DECODE_QUEUE_PLI_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_pli = Some(now);
+        true
+    }
+
+    async fn enqueue(
+        &mut self,
+        pkt: neardesk_transport::ReceivedVideoFrame,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> EnqueueOutcome {
+        if *shutdown_rx.borrow() {
+            return EnqueueOutcome::Shutdown;
+        }
+        if pkt.header.is_keyframe {
+            let mut inner = self.shared.inner.lock();
+            if inner.closed {
+                return EnqueueOutcome::Closed;
+            }
+            let mut skipped = 0;
+            if self.awaiting_keyframe || inner.frames.len() >= self.shared.capacity {
+                skipped = inner.frames.len() as u64;
+                inner.frames.clear();
+            }
+            self.awaiting_keyframe = false;
+            inner.frames.push_back(pkt);
+            drop(inner);
+            self.shared.item.notify_one();
+            return EnqueueOutcome::Enqueued { skipped };
+        }
+        if self.awaiting_keyframe {
+            if self.shared.inner.lock().closed {
+                return EnqueueOutcome::Closed;
+            }
+            let request_pli = self.request_pli_if_due(Instant::now());
+            return EnqueueOutcome::Skipped {
+                skipped: 1,
+                request_pli,
+            };
+        }
+
+        let deadline = tokio::time::Instant::now() + self.grace;
+        let timed_out = loop {
+            let notified = self.shared.space.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.shared.inner.lock();
+                if inner.closed {
+                    return EnqueueOutcome::Closed;
+                }
+                if inner.frames.len() < self.shared.capacity {
+                    inner.frames.push_back(pkt);
+                    drop(inner);
+                    self.shared.item.notify_one();
+                    return EnqueueOutcome::Enqueued { skipped: 0 };
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => return EnqueueOutcome::Shutdown,
+                _ = notified => continue,
+                _ = tokio::time::sleep_until(deadline) => break true,
+            }
+        };
+        debug_assert!(timed_out);
+        // Sustained decoder backlog: drop the broken GOP cleanly so QUIC
+        // streams keep draining and request a fresh IDR immediately.
+        self.awaiting_keyframe = true;
+        let request_pli = self.request_pli_if_due(Instant::now());
+        EnqueueOutcome::Skipped {
+            skipped: 1,
+            request_pli,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Recovery {
     due: Option<Instant>,
@@ -1700,7 +1917,7 @@ impl Recovery {
 }
 
 fn decode_loop(
-    mut packets: mpsc::Receiver<neardesk_transport::ReceivedVideoFrame>,
+    packets: DecodeQueueReceiver,
     mut decoder: Box<dyn neardesk_codec::VideoDecoder>,
     registry: Registry,
     metrics: Arc<Mutex<SessionTelemetry>>,
@@ -1721,7 +1938,7 @@ fn decode_loop(
         (t.codec, t.pixel_format)
     };
     let mut fallback = false;
-    while let Some(pkt) = packets.blocking_recv() {
+    while let Some(pkt) = packets.recv_blocking() {
         let h = pkt.header;
         let profile = (h.codec, h.pixel_format);
         let cfg = EncoderConfig::low_latency_default(h.width, h.height);
@@ -1795,7 +2012,9 @@ fn decode_loop(
                 decoder = sw;
                 current = SOFTWARE;
                 fallback = true;
-                retry.schedule(Instant::now());
+                if profile == SOFTWARE && registry.has_hw_decoder(SOFTWARE) {
+                    retry.schedule(Instant::now());
+                }
                 if profile != SOFTWARE {
                     let _ = order.request(Instant::now());
                     let _ = recovery_tx.send(ControlMessage::UseSoftware);
@@ -2680,6 +2899,151 @@ fn quality_limits_video_independently_of_logical_input() {
 }
 
 #[test]
+fn probe_dimensions_match_aspect_preserving_negotiation() {
+    use neardesk_protocol::Capabilities;
+    for (display, preset) in [
+        ((3840, 2160), Quality::Balanced),
+        ((2940, 1912), Quality::Balanced),
+        ((1920, 1080), Quality::Balanced),
+        ((2560, 1600), Quality::Hd),
+        ((1200, 1920), Quality::Balanced),
+    ] {
+        let caps = preset.limit(Capabilities::software());
+        let req = HandshakeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            session_token: [0; 16],
+            client_name: String::new(),
+            capabilities: caps.clone(),
+        };
+        let neg = negotiate_session(
+            &req,
+            &Capabilities::software(),
+            &[0; 16],
+            display.0,
+            display.1,
+        )
+        .unwrap();
+        assert_eq!(
+            probe_dimensions(display.0, display.1, caps.max_width, caps.max_height),
+            (neg.width, neg.height),
+            "mismatch for display {display:?}"
+        );
+    }
+    assert_eq!(probe_dimensions(3840, 2160, 1920, 1200), (1920, 1080));
+    for quality in [Quality::Balanced, Quality::Hd, Quality::Ultra] {
+        assert_eq!(client_probe_dimensions(quality), (648, 360));
+    }
+}
+
+#[tokio::test]
+async fn decode_queue_absorbs_short_burst_and_drops_sustained_overload_cleanly() {
+    use neardesk_transport::ReceivedVideoFrame;
+    let make_pkt = |seq: u64, is_keyframe: bool| ReceivedVideoFrame {
+        header: VideoFrameHeader {
+            seq,
+            timestamp_us: seq * 16_667,
+            width: 1848,
+            height: 1200,
+            pixel_format: PixelFormat::Nv12,
+            codec: CodecKind::H264,
+            is_keyframe,
+            payload_len: 1,
+        },
+        payload: vec![seq as u8],
+    };
+
+    // 1. Short decode stall (20 ms) is absorbed without dropping P-frames.
+    let (mut tx, rx) = decode_queue(4, Duration::from_millis(64));
+    let (_shut_tx, mut shut_rx) = watch::channel(false);
+    for seq in 0..4 {
+        assert_eq!(
+            tx.enqueue(make_pkt(seq, seq == 0), &mut shut_rx).await,
+            EnqueueOutcome::Enqueued { skipped: 0 }
+        );
+    }
+    let consumer = tokio::task::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        let mut seqs = Vec::new();
+        while let Some(pkt) = rx.recv_blocking() {
+            seqs.push(pkt.header.seq);
+        }
+        seqs
+    });
+    assert_eq!(
+        tx.enqueue(make_pkt(4, false), &mut shut_rx).await,
+        EnqueueOutcome::Enqueued { skipped: 0 }
+    );
+    drop(tx);
+    assert_eq!(consumer.await.unwrap(), vec![0, 1, 2, 3, 4]);
+
+    // 2. Sustained backlog breaks GOP cleanly once, drains P-frames without blocking,
+    // rate-limits PLI, and immediately evicts stale frames when a fresh IDR arrives.
+    let (mut tx, rx) = decode_queue(4, Duration::from_millis(20));
+    for seq in 10..14 {
+        assert_eq!(
+            tx.enqueue(make_pkt(seq, seq == 10), &mut shut_rx).await,
+            EnqueueOutcome::Enqueued { skipped: 0 }
+        );
+    }
+    assert_eq!(
+        tx.enqueue(make_pkt(14, false), &mut shut_rx).await,
+        EnqueueOutcome::Skipped {
+            skipped: 1,
+            request_pli: true
+        }
+    );
+    let fast_start = Instant::now();
+    assert_eq!(
+        tx.enqueue(make_pkt(15, false), &mut shut_rx).await,
+        EnqueueOutcome::Skipped {
+            skipped: 1,
+            request_pli: false
+        }
+    );
+    assert!(
+        fast_start.elapsed() < Duration::from_millis(10),
+        "broken GOP P-frame should drain immediately without blocking"
+    );
+    assert_eq!(
+        tx.enqueue(make_pkt(16, true), &mut shut_rx).await,
+        EnqueueOutcome::Enqueued { skipped: 4 }
+    );
+    assert_eq!(
+        tx.enqueue(make_pkt(17, false), &mut shut_rx).await,
+        EnqueueOutcome::Enqueued { skipped: 0 }
+    );
+    drop(tx);
+    let drained = tokio::task::spawn_blocking(move || {
+        let mut seqs = Vec::new();
+        while let Some(pkt) = rx.recv_blocking() {
+            seqs.push(pkt.header.seq);
+        }
+        seqs
+    })
+    .await
+    .unwrap();
+    assert_eq!(drained, vec![16, 17]);
+
+    // 3. A periodic IDR arriving when the queue is full evicts stale frames immediately.
+    let (mut tx, rx) = decode_queue(2, Duration::from_millis(64));
+    assert_eq!(
+        tx.enqueue(make_pkt(20, true), &mut shut_rx).await,
+        EnqueueOutcome::Enqueued { skipped: 0 }
+    );
+    assert_eq!(
+        tx.enqueue(make_pkt(21, false), &mut shut_rx).await,
+        EnqueueOutcome::Enqueued { skipped: 0 }
+    );
+    assert_eq!(
+        tx.enqueue(make_pkt(22, true), &mut shut_rx).await,
+        EnqueueOutcome::Enqueued { skipped: 2 }
+    );
+    drop(tx);
+    assert_eq!(rx.recv_blocking().unwrap().header.seq, 22);
+    assert!(rx.recv_blocking().is_none());
+}
+
+#[test]
 fn stale_move_cannot_click_after_display_switch() {
     let mut last = None;
     let motion = |display_id| InputEvent::MouseMove {
@@ -2706,7 +3070,7 @@ fn stale_move_cannot_click_after_display_switch() {
 fn hardware_recovery_after_corrupt_idr() -> anyhow::Result<()> {
     use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
     use neardesk_transport::ReceivedVideoFrame;
-    let registry = Registry::probe(1280, 720);
+    let registry = Registry::probe(1280, 720).with_hw_h264_decoder();
     let cfg = EncoderConfig::low_latency_default(1280, 720);
     let decoder = registry.decoder(SOFTWARE, cfg)?;
     let backend = decoder.backend();
@@ -2733,7 +3097,11 @@ fn hardware_recovery_after_corrupt_idr() -> anyhow::Result<()> {
         },
         payload,
     };
-    let (tx, rx) = mpsc::channel(2);
+    let (mut tx, rx) = decode_queue(DECODE_QUEUE_CAPACITY, DECODE_QUEUE_GRACE);
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let (ctrl, _) = mpsc::unbounded_channel();
     let metrics = Arc::new(Mutex::new(SessionTelemetry {
         codec: SOFTWARE.0,
@@ -2755,12 +3123,12 @@ fn hardware_recovery_after_corrupt_idr() -> anyhow::Result<()> {
             }),
         )
     });
-    tx.blocking_send(packet(0, vec![0, 0, 1, 0x65, 0]))?;
-    tx.blocking_send(packet(1, good.data.clone()))?;
+    rt.block_on(tx.enqueue(packet(0, vec![0, 0, 1, 0x65, 0]), &mut shutdown_rx));
+    rt.block_on(tx.enqueue(packet(1, good.data.clone()), &mut shutdown_rx));
     frames.recv_timeout(Duration::from_secs(9))?;
     assert_eq!(metrics.lock().decoder, "OpenH264");
     std::thread::sleep(Duration::from_millis(5100));
-    tx.blocking_send(packet(2, good.data))?;
+    rt.block_on(tx.enqueue(packet(2, good.data), &mut shutdown_rx));
     drop(tx);
     worker.join().unwrap();
     let t = metrics.lock();

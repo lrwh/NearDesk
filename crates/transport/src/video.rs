@@ -229,7 +229,7 @@ pub struct VideoStreamReceiver {
 impl VideoStreamReceiver {
     #[must_use]
     pub fn spawn(conn: Connection) -> Self {
-        let (tx, rx) = mpsc::channel(2);
+        let (tx, rx) = mpsc::channel(4);
         let acceptor = tokio::spawn(async move {
             let mut readers = tokio::task::JoinSet::new();
             let mut pending = Reorder::default();
@@ -436,7 +436,7 @@ impl AckWindow {
         let budget = smooth.max(sample).min(10000.);
         self.limit = (((budget + 25.) / (period.as_secs_f32() * 1000.).max(1.)).ceil() as usize
             + 2)
-        .clamp(4, MAX_READERS);
+        .clamp(6, MAX_READERS);
         self.timeout = Duration::from_millis((budget * 3.).ceil().max(150.) as u64);
     }
 }
