@@ -46,14 +46,28 @@ impl Desktop {
             ConnectionPathKind::Relay => "Relay",
             ConnectionPathKind::Unknown => "检测中",
         };
-        let metrics = if w < 880. {
-            format!("{path}   RTT {rtt} ms   {:.0} FPS", t.fps)
+        let metrics = if self.view.size.0 == 0 {
+            "等待首帧".to_owned()
+        } else if w < 880. {
+            self.view.status()
         } else {
-            format!(
-                "{path}   RTT {rtt} ms   {:.0} FPS   {}  {}",
-                t.fps, t.codec, t.pixel_format
-            )
+            format!("{}  {path}  {rtt} ms  {:.0} FPS", self.view.status(), t.fps)
         };
+        ui.ctx().input(|i| {
+            for event in &i.events {
+                if let Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } = event
+                    && i.focused
+                    && crate::view::shortcut(*key)
+                {
+                    self.view.adjust(*key);
+                }
+            }
+        });
         let mut disconnect = false;
         Panel::top("toolbar")
             .exact_size(42.)
@@ -222,7 +236,7 @@ impl Desktop {
         } else if self.ui.panel == PanelKind::Quality {
             Some(Rect::from_min_size(
                 ui.max_rect().min + vec2(210., 52.),
-                vec2(296., 232.),
+                vec2(296., 380.),
             ))
         } else if self.ui.panel == PanelKind::Displays {
             Some(Rect::from_min_size(
@@ -235,6 +249,10 @@ impl Desktop {
         let overlays = [
             overlay.unwrap_or(Rect::NOTHING),
             notice.unwrap_or(Rect::NOTHING),
+            Rect::from_min_max(
+                pos2(f32::NEG_INFINITY, f32::NEG_INFINITY),
+                pos2(f32::INFINITY, ui.max_rect().top() + 42.),
+            ),
         ];
         self.render.tick();
         CentralPanel::no_frame()
@@ -245,10 +263,32 @@ impl Desktop {
                     let mut fresh = false;
                     if let Some((_, f)) = self.latest.take_latest() {
                         fresh = true;
+                        if self.view.waiting == Some(t.selected) {
+                            self.view.waiting = None;
+                        }
                         render::Video::upload(&mut self.video, state, &f)
                     }
                     if let Some(video) = &self.video {
-                        let rect = video.paint(ui, &state.queue, self.ui.cas);
+                        let area = ui.available_rect_before_wrap();
+                        if self.view.dragging {
+                            ui.ctx().input(|i| {
+                                let allowed =
+                                    |pos| crate::input_map::in_video(area, &overlays, pos);
+                                if i.focused
+                                    && i.pointer.primary_down()
+                                    && i.pointer.press_origin().is_some_and(allowed)
+                                    && i.pointer.hover_pos().is_some_and(allowed)
+                                {
+                                    self.view.pan += i.pointer.delta();
+                                }
+                            });
+                            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                        }
+                        let rect = video.paint(ui, &state.queue, self.ui.cas, &mut self.view);
+                        let forward = t.control
+                            && !self.view.dragging
+                            && self.view.waiting.is_none()
+                            && active.display_id() == t.selected;
                         if fresh {
                             self.render.count += 1;
                             self.render.ms = now.elapsed().as_secs_f32() * 1000.;
@@ -258,7 +298,7 @@ impl Desktop {
                             .input(|i| i.pointer.hover_pos().filter(|_| i.focused));
                         if hide_cursor(
                             self.ui.hide_cursor,
-                            t.control,
+                            forward,
                             t.embedded_cursor,
                             rect,
                             &overlays,
@@ -266,9 +306,11 @@ impl Desktop {
                         ) {
                             ui.ctx().set_cursor_icon(CursorIcon::None);
                         }
-                        if t.control {
+                        if forward {
                             ui.ctx()
                                 .input(|i| self.input.forward(i, rect, active, &overlays));
+                        } else if t.control {
+                            self.input.release(active);
                         }
                     } else {
                         centered(ui, ui.max_rect(), "正在等待首帧…", 16., WHITE)
@@ -347,6 +389,63 @@ impl Desktop {
                         ) {
                             self.ui.cas = !self.ui.cas;
                         }
+                        fill(ui, rect(ui, 16., 229., 264., 1.), 0., p.line);
+                        label(ui, 17., 250., self.view.status(), 14., p.text);
+                        for (idx, (name, key)) in [
+                            ("适应窗口 F6", Key::F6),
+                            ("物理 1:1 F7", Key::F7),
+                            ("−  F8", Key::F8),
+                            ("+  F9", Key::F9),
+                            ("拖动平移 F10", Key::F10),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let (x, y, width) = match idx {
+                                0 => (16., 269., 128.),
+                                1 => (152., 269., 128.),
+                                2 => (16., 311., 59.),
+                                3 => (83., 311., 61.),
+                                _ => (152., 311., 128.),
+                            };
+                            let b = rect(ui, x, y, width, 34.);
+                            let a = hit(ui, b, name);
+                            let selected = match key {
+                                Key::F6 => self.view.zoom.is_none(),
+                                Key::F7 => self.view.zoom == Some(1.),
+                                Key::F10 => self.view.dragging,
+                                _ => false,
+                            };
+                            fill(
+                                ui,
+                                b,
+                                7.,
+                                if selected {
+                                    BLUE
+                                } else if a.hovered() {
+                                    p.tint
+                                } else {
+                                    p.card
+                                },
+                            );
+                            centered(ui, b, name, 13., if selected { WHITE } else { p.accent });
+                            if a.clicked() {
+                                self.view.adjust(key);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        label(
+                            ui,
+                            17.,
+                            361.,
+                            if self.view.dragging {
+                                "平移中 · 再按 F10 退出"
+                            } else {
+                                "自定义缩放 10% – 400%"
+                            },
+                            12.,
+                            p.sub,
+                        );
                     } else if self.ui.panel == PanelKind::Diagnostics {
                         title(ui, 17., 24., "性能诊断", 16., p.text);
                         if tool(
@@ -425,6 +524,8 @@ impl Desktop {
                                             neardesk_protocol::InputEvent::ReleaseAllModifiers,
                                         );
                                         self.input = Default::default();
+                                        self.view.waiting = Some(*id);
+                                        self.view.pan = Vec2::ZERO;
                                         active.select_display(*id)
                                     }
                                     self.ui.panel = PanelKind::Closed;

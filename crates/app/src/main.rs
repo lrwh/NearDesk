@@ -15,6 +15,7 @@ mod latest_frame;
 mod permissions;
 mod render;
 mod session;
+mod view;
 
 use clap::{Parser, ValueEnum};
 use eframe::egui;
@@ -194,6 +195,7 @@ struct Desktop {
     latest: LatestFrameSlot,
     video: Option<render::Video>,
     render: RenderStats,
+    view: view::View,
     input: input_map::RemoteInput,
     input_epoch: u64,
 }
@@ -230,6 +232,7 @@ impl Desktop {
             latest: Default::default(),
             video: None,
             render: Default::default(),
+            view: Default::default(),
             input: Default::default(),
             input_epoch: 0,
         }
@@ -271,6 +274,7 @@ impl Desktop {
             RelaySelection::DefaultPublic
         };
         self.render = Default::default();
+        self.view = Default::default();
         self.latest = LatestFrameSlot::new();
         self.session = Some(match mode {
             Mode::Host => session::start_host_session(

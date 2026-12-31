@@ -11,6 +11,7 @@ struct Params {
     cas: u32,
     source_size: vec2<u32>,
     output_size: vec2<u32>,
+    crop: vec4<f32>,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -41,7 +42,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
 
     var out: VertexOut;
     out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
-    out.uv = uvs[vid];
+    out.uv = params.crop.xy + uvs[vid] * params.crop.zw;
     return out;
 }
 
