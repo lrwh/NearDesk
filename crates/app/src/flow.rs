@@ -110,7 +110,8 @@ impl Abr {
             }
         };
         let loss = lost as f32 / sent.max(1) as f32;
-        let score = (loss * 33.).max(jitter).max(dropped as f32).min(1.);
+        let stale_score = (dropped as f32 * 0.55).min(1.);
+        let score = (loss * 33.).max(jitter).max(stale_score).min(1.);
         self.pressure = 0.7 * self.pressure + 0.3 * score;
         self.elapsed = self.elapsed.saturating_add(1);
         if self.elapsed < 6 {
@@ -352,4 +353,48 @@ fn packet_loss_limits_pli_until_idr() {
     assert!(!order.request(now + Duration::from_millis(16)));
     assert!(order.accept(4, true));
     assert!(order.accept(5, false));
+}
+
+#[test]
+fn low_rtt_wifi_tolerates_sporadic_stale_without_avalanche() {
+    use neardesk_transport::{ConnectionPathKind, video::AckWindow};
+    let mut window = AckWindow::default();
+    let period = Duration::from_secs_f64(1. / 60.);
+    window.update(Some(4.5), period);
+    assert_eq!(window.limit, 6);
+    assert_eq!(window.timeout, Duration::from_millis(150));
+
+    // Sporadic single stale frames on a clean 4.5 ms Wi-Fi link must not collapse bitrate.
+    let mut abr = Abr::new(6_000_000);
+    let mut stats = ConnectionStats {
+        bytes: 0,
+        sent: 0,
+        lost: 0,
+        path_kind: ConnectionPathKind::Direct,
+        rtt_ms: Some(4.5),
+    };
+    let mut stale = 0;
+    for tick in 1..=30 {
+        stats.sent += 120;
+        if tick % 2 == 1 {
+            stale += 1;
+        }
+        assert_eq!(
+            abr.sample(&stats, stale),
+            None,
+            "unexpected bitrate slash on tick {tick}"
+        );
+    }
+    assert_eq!(abr.current, 6_000_000);
+
+    // Burst stale frames (>= 2 per window) still trigger prompt backoff.
+    let mut reduced = None;
+    for _ in 0..6 {
+        stats.sent += 120;
+        stale += 2;
+        if let Some(bps) = abr.sample(&stats, stale) {
+            reduced = Some(bps);
+        }
+    }
+    assert_eq!(reduced, Some(4_500_000));
 }
