@@ -8,10 +8,42 @@ pub struct View {
     pub dragging: bool,
     pub scale: f32,
     pub size: (u32, u32),
+    pub rendered: Option<u64>,
     pub waiting: Option<u32>,
+    after_ack: Option<Option<u64>>,
 }
 
 impl View {
+    pub fn switch(&mut self, id: u32) {
+        self.waiting = Some(id);
+        self.pan = Vec2::ZERO;
+        self.after_ack = None;
+    }
+    // Control and video travel independently. Even a freshly uploaded
+    // frame could have been queued before the display acknowledgement.
+    pub fn observe_display(
+        &mut self,
+        selected: u32,
+        idr: Option<u64>,
+        rendered: Option<u64>,
+    ) -> bool {
+        if self.waiting != Some(selected) {
+            return false;
+        }
+        let Some(previous) = self.after_ack else {
+            self.after_ack = Some(idr);
+            return true;
+        };
+        if idr != previous
+            && let Some(key) = idr
+            && rendered.is_some_and(|seq| seq >= key)
+        {
+            self.waiting = None;
+            self.after_ack = None;
+        }
+        false
+    }
+
     pub fn adjust(&mut self, key: Key) {
         let scale = self.zoom.unwrap_or(self.scale);
         match key {
@@ -89,4 +121,17 @@ fn physical_pixels_pan_and_fit() {
         assert!(area.expand(1.).contains_rect(fit));
         assert_eq!(view.pan, Vec2::ZERO);
     }
+}
+
+#[test]
+fn display_switch_requires_new_idr_and_uploaded_frame() {
+    let mut v = View::default();
+    v.switch(2);
+    assert!(!v.observe_display(1, Some(41), Some(42)));
+    assert!(v.observe_display(2, Some(41), Some(43)));
+    assert!(!v.observe_display(2, Some(41), Some(44)));
+    assert!(!v.observe_display(2, Some(45), Some(44)));
+    assert_eq!(v.waiting, Some(2));
+    assert!(!v.observe_display(2, Some(45), Some(46)));
+    assert_eq!(v.waiting, None);
 }

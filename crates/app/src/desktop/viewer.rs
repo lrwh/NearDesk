@@ -263,10 +263,14 @@ impl Desktop {
                     let mut fresh = false;
                     if let Some((_, f)) = self.latest.take_latest() {
                         fresh = true;
-                        if self.view.waiting == Some(t.selected) {
-                            self.view.waiting = None;
-                        }
+                        self.view.rendered = Some(f.seq);
                         render::Video::upload(&mut self.video, state, &f)
+                    }
+                    if self
+                        .view
+                        .observe_display(t.selected, t.last_idr, self.view.rendered)
+                    {
+                        active.request_keyframe(KeyframeReason::Manual);
                     }
                     if let Some(video) = &self.video {
                         let area = ui.available_rect_before_wrap();
@@ -307,8 +311,9 @@ impl Desktop {
                             ui.ctx().set_cursor_icon(CursorIcon::None);
                         }
                         if forward {
-                            ui.ctx()
-                                .input(|i| self.input.forward(i, rect, active, &overlays));
+                            ui.ctx().input(|i| {
+                                self.input.forward(i, rect, active, &overlays, t.selected)
+                            });
                         } else if t.control {
                             self.input.release(active);
                         }
@@ -519,13 +524,9 @@ impl Desktop {
                                     )
                                     .clicked()
                                 {
-                                    if t.selected != *id {
-                                        active.send_input(
-                                            neardesk_protocol::InputEvent::ReleaseAllModifiers,
-                                        );
-                                        self.input = Default::default();
-                                        self.view.waiting = Some(*id);
-                                        self.view.pan = Vec2::ZERO;
+                                    if t.selected != *id || self.view.waiting.is_some() {
+                                        self.input.release(active);
+                                        self.view.switch(*id);
                                         active.select_display(*id)
                                     }
                                     self.ui.panel = PanelKind::Closed;

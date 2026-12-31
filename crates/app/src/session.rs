@@ -76,6 +76,7 @@ pub struct SessionTelemetry {
     pub decode_note: &'static str,
     pub decode_errors: u32,
     pub retries: u8,
+    pub last_idr: Option<u64>,
     pub first_decoder: &'static str,
     #[cfg(test)]
     refinements: u32,
@@ -132,6 +133,7 @@ impl Default for SessionTelemetry {
             decode_note: "等待关键帧",
             decode_errors: 0,
             retries: 0,
+            last_idr: None,
             first_decoder: "等待首帧",
             #[cfg(test)]
             refinements: 0,
@@ -1795,6 +1797,9 @@ fn decode_loop(
             Ok(Some(decoded)) => {
                 let mut t = metrics.lock();
                 t.codec = profile.0;
+                if h.is_keyframe {
+                    t.last_idr = Some(h.seq);
+                }
                 t.decoder = decoder.backend();
                 t.decoder_fallback = fallback;
                 t.decode_ms = started.elapsed().as_secs_f32() * 1000.;
@@ -2312,9 +2317,9 @@ mod tests {
         let mut remote = crate::input_map::RemoteInput::default();
         let mut input = eframe::egui::InputState::default();
         input.focused = true;
-        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[]);
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[], 0);
         input.focused = false;
-        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[]);
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, &[], 0);
         let mut last = None;
         while let Ok(msg) = rx.try_recv() {
             last = Some(msg);

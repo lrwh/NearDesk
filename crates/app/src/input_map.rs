@@ -152,8 +152,9 @@ impl RemoteInput {
         rect: egui::Rect,
         session: &ActiveSession,
         overlays: &[egui::Rect],
+        displayed: u32,
     ) {
-        self.forward_events(i, rect, overlays, session.display_id(), |event| {
+        self.forward_events(i, rect, overlays, displayed, |event| {
             session.send_input(event)
         });
     }
