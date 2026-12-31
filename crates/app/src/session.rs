@@ -423,7 +423,10 @@ pub fn start_host_session(
     let tel_clone = Arc::clone(&telemetry);
 
     rt.spawn(async move {
-        let _listener = opts.identity.listener.lock().await;
+        // Drop the host identity (including its file lock) before waking
+        // anyone waiting for listener teardown.
+        let _listener = opts.identity.listener.clone().lock_owned().await;
+        let opts = opts;
         if *shutdown_rx.borrow() {
             return;
         }
