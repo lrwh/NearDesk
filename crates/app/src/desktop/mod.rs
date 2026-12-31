@@ -1,4 +1,5 @@
 use crate::language::{Language, Msg};
+mod connection;
 mod home;
 mod pages;
 mod viewer;
@@ -42,6 +43,7 @@ pub struct State {
     cas: bool,
     host: bool,
     recorded: bool,
+    connection: connection::Screen,
     pub clipboard: bool,
     system_clipboard: Option<arboard::Clipboard>,
     history: History,
@@ -74,6 +76,7 @@ impl Default for State {
             cas: true,
             host: false,
             recorded: false,
+            connection: Default::default(),
             clipboard: true,
             system_clipboard: None,
             history: Default::default(),
@@ -91,6 +94,7 @@ impl State {
     pub fn begin(&mut self, mode: Mode) {
         self.host = mode == Mode::Host;
         self.recorded = false;
+        self.connection = Default::default();
         self.reveal = false;
         self.copied = None;
         self.message = None;
@@ -225,7 +229,6 @@ impl State {
 
 impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        let lang = self.ui.language;
         let p = Palette::new(self.ui.dark);
         let t = self.frame_snapshot(ui.ctx());
         let connected = t.state == Status::Connected;
@@ -237,14 +240,17 @@ impl eframe::App for Desktop {
             self.ui.notify(Msg::Refreshed);
         }
         self.handle_end(ui.ctx(), &t);
-        if connected && !self.ui.host {
-            if !self.ui.recorded {
+        if !self.ui.host && self.session.is_some() {
+            if connected && !self.ui.recorded {
                 self.ui.recorded = true;
                 if self.ui.history.remember(&self.opts.ticket).is_err() {
                     self.ui.notify(Msg::HistoryFailed)
                 } else if self.ui.history.entries.first().is_some_and(|e| e.saved) {
                     self.history_action(0, Action::Store, ui.ctx());
                 }
+            }
+            if self.video.is_none() && self.connection_page(ui, &t, &p) {
+                return;
             }
             self.viewer(ui, frame, &t, &p);
         } else {
@@ -283,53 +289,6 @@ impl eframe::App for Desktop {
                 && consent(self.ui.language, ui.ctx(), &p, active, &t, *id, node)
             {
                 self.refresh_code(ui);
-            }
-            if !self.ui.host && self.session.is_some() {
-                Modal::new("connecting".into())
-                    .frame(Frame::NONE.fill(p.bg).inner_margin(24).corner_radius(16.))
-                    .show(ui.ctx(), |ui| {
-                        ui.set_min_size(vec2(340., 194.));
-                        icon(
-                            ui,
-                            Icon::Shield,
-                            rect(ui, 0., 0., 30., 30.).center(),
-                            27.,
-                            p.accent,
-                        );
-                        let waiting = !t.local_id.is_empty();
-                        title(
-                            ui,
-                            42.,
-                            15.,
-                            if waiting {
-                                lang.text(Msg::Waiting)
-                            } else {
-                                lang.text(Msg::Connecting)
-                            },
-                            20.,
-                            p.text,
-                        );
-                        label(ui, 0., 55., lang.text(Msg::VerifyLocal), 14., p.sub);
-                        fill(ui, rect(ui, 0., 76., 340., 44.), 9., p.tint);
-                        mono(
-                            ui,
-                            16.,
-                            98.,
-                            if waiting { &t.local_id } else { "…" },
-                            20.,
-                            p.accent,
-                        );
-                        let cancel = rect(ui, 0., 152., 340., 42.);
-                        let a = hit(ui, cancel, "cancel");
-                        if a.hovered() {
-                            fill(ui, cancel, 9., p.card)
-                        }
-                        outline(ui, cancel, 9., p.edge);
-                        centered(ui, cancel, lang.text(Msg::Cancel), 15., p.text);
-                        if a.clicked() {
-                            self.stop(ui.ctx())
-                        }
-                    });
             }
             self.notice(ui);
         }
@@ -427,6 +386,7 @@ impl Desktop {
     }
     fn stop(&mut self, ctx: &Context) {
         self.refreshing = false;
+        self.ui.connection = Default::default();
         self.session = None;
         self.video = None;
         self.input = Default::default();
@@ -768,7 +728,7 @@ mod standby_tests {
         app.handle_end(&ctx, &failure);
         assert!(app.ui.message.is_some());
         assert!(waiting(&app).await == code);
-        for action in ["cancel", "reject", "disconnect", "remote"] {
+        for action in ["cancel", "escape", "reject", "disconnect", "remote"] {
             let mut peer = desktop();
             peer.start(Mode::Host, &ctx);
             let ticket = waiting(&peer).await;
@@ -784,7 +744,43 @@ mod standby_tests {
             peer.start(Mode::Client, &ctx);
             assert!(!peer.can_dial() && peer.ui.host && snapshot(&peer).pending.is_some());
             match action {
-                "cancel" => app.stop(&ctx),
+                "cancel" | "escape" => {
+                    let t = wait(&app, |t| t.state == Status::AwaitingApproval).await;
+                    assert_eq!(t.local_id, snapshot(&peer).pending.unwrap().1);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(760., 520.));
+                    let pos = pos2(380., 391.);
+                    let press = |pressed| Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    let escape = Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    };
+                    let events = if action == "escape" {
+                        vec![escape]
+                    } else {
+                        vec![Event::PointerMoved(pos), press(true), press(false)]
+                    };
+                    for event in events {
+                        let _ = ctx.run_ui(
+                            RawInput {
+                                screen_rect: Some(screen),
+                                events: vec![event],
+                                ..Default::default()
+                            },
+                            |ui| {
+                                assert!(app.connection_page(ui, &t, &Palette::new(false)));
+                            },
+                        );
+                    }
+                    assert!(!app.ui.recorded);
+                }
                 "reject" => {
                     peer.session.as_ref().unwrap().answer(id, None);
                     let error = wait(&app, |t| matches!(t.state, Status::Error(_))).await;

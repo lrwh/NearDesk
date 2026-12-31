@@ -24,6 +24,8 @@ pub enum ConnectionState {
     Idle,
     HostingWaiting,
     Connecting,
+    SendingRequest,
+    AwaitingApproval,
     Connected,
     Error(String),
 }
@@ -34,6 +36,8 @@ impl std::fmt::Display for ConnectionState {
             Self::Idle => write!(f, "Idle"),
             Self::HostingWaiting => write!(f, "Waiting for peer"),
             Self::Connecting => write!(f, "Connecting..."),
+            Self::SendingRequest => write!(f, "Sending request"),
+            Self::AwaitingApproval => write!(f, "Waiting for approval"),
             Self::Connected => write!(f, "Connected"),
             Self::Error(msg) => write!(f, "Error: {msg}"),
         }
@@ -1296,14 +1300,23 @@ pub fn start_client_session(
             }
         };
 
+        let local_id = iroh::EndpointId::from_bytes(&endpoint.endpoint_id_bytes())
+            .expect("local identity")
+            .to_string()
+            .chars()
+            .take(12)
+            .collect();
+        tel_clone.lock().local_id = local_id;
+        on_repaint();
         tokio::select! {
             biased;
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
             _=endpoint.wait_discovery()=>{}
         }
-        let registry = tokio::task::spawn_blocking(|| Registry::probe(1280, 720))
-            .await
-            .unwrap_or_default();
+        let registry = tokio::select! {
+            _=shutdown_rx.changed()=>{endpoint.close().await;return;}
+            result=tokio::task::spawn_blocking(|| Registry::probe(1280, 720))=>result.unwrap_or_default(),
+        };
         let missing_relay = ticket.relay_urls.is_empty()
             && !matches!(
                 opts.relay,
@@ -1334,12 +1347,7 @@ pub fn start_client_session(
             return;
         };
 
-        tel_clone.lock().local_id = iroh::EndpointId::from_bytes(&endpoint.endpoint_id_bytes())
-            .expect("local identity")
-            .to_string()
-            .chars()
-            .take(12)
-            .collect();
+        tel_clone.lock().state = ConnectionState::SendingRequest;
         on_repaint();
         // Perform handshake
         let req = HandshakeRequest {
@@ -1348,16 +1356,20 @@ pub fn start_client_session(
             client_name: "neardesk-client".to_string(),
             capabilities: opts.quality.limit(registry.capabilities()),
         };
-        if let Err(e) = ctrl_send
-            .send(&ControlMessage::HandshakeReq(req.clone()))
-            .await
-        {
+        let request = ControlMessage::HandshakeReq(req.clone());
+        let sent = tokio::select! {
+            _=shutdown_rx.changed()=>{endpoint.close().await;return;}
+            result=ctrl_send.send(&request)=>result,
+        };
+        if let Err(e) = sent {
             tel_clone.lock().state = ConnectionState::Error(format!("handshake send: {e}"));
             on_repaint();
             endpoint.close().await;
             return;
         }
 
+        tel_clone.lock().state = ConnectionState::AwaitingApproval;
+        on_repaint();
         let response = tokio::select! {
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
             result=tokio::time::timeout(Duration::from_secs(90), ctrl_recv.recv())=>result,

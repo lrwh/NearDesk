@@ -48,7 +48,12 @@ messages! {
     Refreshed => "Code refreshed. All old codes are now invalid.", "已刷新连接码，旧连接码已失效";
     HistoryFailed => "Could not save recent connections.", "最近连接保存失败";
     Waiting => "Waiting for approval", "等待对方确认";
-    Connecting => "Connecting", "正在建立连接";
+    Connecting => "Connecting to remote device", "正在连接远程设备";
+    Sending => "Sending connection request", "正在发送连接请求";
+    Securing => "Establishing a secure connection", "正在建立安全连接";
+    Secured => "End-to-end encryption active", "已建立端到端加密连接";
+    LocalPrint => "Your fingerprint", "本机指纹";
+    EscapeHint => "Press Esc to cancel the connection.", "按 Esc 键可取消连接";
     VerifyLocal => "Ask the host to check this fingerprint first.", "请让对方核对本机节点指纹后再授权";
     Cancel => "Cancel connection", "取消连接";
     RefreshFailed => "Old codes remain valid. Check permissions and close other instances.", "刷新失败，旧码未撤销，请检查配置权限或其他实例";
