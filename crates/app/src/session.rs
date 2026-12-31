@@ -2123,6 +2123,20 @@ mod tests {
         let identity = open()?;
         let old = listen(identity.clone());
         let first = code(&old).await;
+        let mut variant = ConnectionTicket::decode_string(&first)?;
+        variant.direct_addrs.push(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            identity.credentials().1.unwrap(),
+        )));
+        variant.direct_addrs.reverse();
+        variant.relay_urls = vec!["https://a.invalid/".into(), "https://b.invalid/".into()];
+        let alternate = variant.encode_string()?;
+        let before = dial(alternate.clone());
+        until(|| old.snapshot().pending.is_some()).await;
+        old.answer(old.snapshot().pending.unwrap().0, None);
+        until(|| before.snapshot().state == ConnectionState::Error("access denied".into())).await;
+        drop(before);
+        until(|| old.snapshot().pending.is_none()).await;
         let waiting = dial(first.clone());
         until(|| old.snapshot().pending.is_some()).await;
         let pending = old.snapshot().pending.unwrap().0;
@@ -2139,10 +2153,8 @@ mod tests {
         a.session_token = b.session_token;
         assert!(a == b);
         // Observe token comparison on the live replacement listener, not just a client timeout.
-        let mut variant = ConnectionTicket::decode_string(&first)?;
-        variant.direct_addrs.push(("127.0.0.1:1").parse()?);
-        variant.direct_addrs.reverse();
-        let variants = [first, variant.encode_string()?];
+        variant.relay_urls.reverse();
+        let variants = [first, alternate, variant.encode_string()?];
         for raw in &variants {
             let denied = dial(raw.clone());
             until(|| host.snapshot().rejected_token).await;
