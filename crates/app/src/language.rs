@@ -36,6 +36,23 @@ macro_rules! messages {
 }
 
 messages! {
+    AutoSave => "Save new connection codes in the system vault", "自动将新设备连接码保存到系统凭据库";
+    AutoDownload => "Automatically check and download stable updates", "自动检查并下载正式版更新";
+    CheckNow => "Check for updates", "检查更新";
+    Current => "Up to date", "已是最新版本";
+    Checking => "Checking…", "正在检查…";
+    Download => "Download", "下载更新";
+    Downloading => "Downloading and verifying…", "正在下载并校验…";
+    Install => "Open installer", "打开安装包";
+    Opened => "Installer opened", "已打开安装包";
+    Opening => "Opening installer…", "正在打开安装包…";
+    FailedUpdate => "Update failed. Retry or visit GitHub.", "更新失败，请重试或前往 GitHub";
+    UpdateReady => "Update available", "有可用更新";
+    InstallIdle => "Stop sharing before installing.", "请先关闭共享再安装";
+    InstallHelp => "Confirm installation in the system installer.", "下载并校验后，由你确认安装";
+    SavePrefs => "Could not save preferences.", "无法保存偏好设置";
+    Updates => "Updates", "版本更新";
+
     SaveLanguage => "Could not save language. This change applies until exit.", "无法保存语言偏好，本次运行仍生效";
     Relay => "Relay", "中继";
     Local => "This device", "本机";
@@ -159,7 +176,7 @@ messages! {
     Synthetic => "Use a test image (real input disabled)", "使用合成测试画面（禁用真实输入）";
     EndFirst => "End the current session or respond to the request first.", "请先结束当前连接或处理接入请求";
     VaultBusy => "Accessing the system credential store. Please wait.", "正在访问系统凭据库，请稍候";
-    UpdateFirst => "Copy a fresh code and use Paste & connect.", "请先复制对方的新码，点击粘贴更新";
+    UpdateFirst => "Copy a fresh code and use Paste & connect.", "请先复制对方的新码，点击粘贴连接码并连接";
     SaveFailed => "Could not save history.", "记录保存失败";
     Partial => "Code saved but history update failed. Retry or choose Forget.", "系统已记住，记录保存失败，请重试或忘记";
     Saved => "Saved to the system credential store.", "已保存到系统凭据库";
@@ -167,14 +184,15 @@ messages! {
     StoreFailed => "Could not save the code. It is available in memory only.", "系统保存失败，新码仅保留在内存中";
     RemoveFailed => "Entry kept. Unlock the credential store and retry deletion.", "无法删除系统凭据，已保留记录，请解锁后重试";
     Reading => "Accessing the system credential store…", "正在访问系统凭据库…";
-    HistoryHint => "Remember saves codes in the system vault. Approval is always required.", "默认仅本次运行可用。记住后由系统凭据库保存，每次仍需对方确认。";
+    HistoryHint => "Codes are saved in the system vault when available. Approval is still required.", "连接成功后自动存入系统凭据库，每次连接仍需对方确认。";
+    PrivateHistory => "New codes stay in memory unless you choose Remember.", "新设备连接码仅本次可用，点击记住可保存。";
     Empty => "No recent connections", "暂无连接记录";
     Alias => "Add a device note", "添加设备备注";
     Remembered => "Saved", "已记住";
     Temporary => "In memory", "仅本次";
-    UpdateNeeded => "Needs code", "需更新";
+    UpdateNeeded => "Needs code", "缺少连接码";
     UpdateHint => "Paste a fresh code for this device from the clipboard and connect", "从剪贴板读取同一设备的新码并连接";
-    Update => "Paste & connect", "粘贴更新并连";
+    Update => "Paste & connect", "粘贴连接码并连接";
     Forget => "Forget", "忘记";
     Remember => "Remember", "记住";
     Delete => "Delete record and credential", "删除记录和凭据";

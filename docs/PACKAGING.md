@@ -61,7 +61,7 @@ cargo --version
   version=$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)
   NEARDESK_DIST="$out" ./packaging/macos/package-dmg.sh
   cd "$out"
-  dmg="NearDesk-$version-macos-$arch.dmg"
+  dmg="NearDesk-$version-macos-${arch/x86_64/x64}.dmg"
   hdiutil verify "$dmg"
   mount=$(mktemp -d)
   hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
@@ -97,7 +97,7 @@ cargo --version
 
 ## 3. 回传与排错
 
-看到「归档验证完成」后，私下回传输出目录中的 DMG 和对应的 .sha256 文件，注明架构、提交号、macOS 版本以及是否实际启动过。接收者将两份文件放在同一目录，执行 `shasum -a 256 -c 文件名.dmg.sha256`。双击对应芯片的 `NearDesk-0.1.1-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.1-macos-x86_64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「隐私与安全性」授权屏幕录制和辅助功能，完全退出并重启应用。
+看到「归档验证完成」后，私下回传输出目录中的 DMG 和对应的 .sha256 文件，注明架构、提交号、macOS 版本以及是否实际启动过。接收者将两份文件放在同一目录，执行 `shasum -a 256 -c 文件名.dmg.sha256`。双击对应芯片的 `NearDesk-0.1.1-macos-arm64.dmg`（Apple Silicon）或 `NearDesk-0.1.1-macos-x64.dmg`（Intel），把 NearDesk.app 拖入「应用程序」。应用使用临时签名，未经 Apple 公证。如被拦截，仅在确认来源可信且哈希一致后执行 `xattr -dr com.apple.quarantine /Applications/NearDesk.app`。在「隐私与安全性」授权屏幕录制和辅助功能，完全退出并重启应用。
 
 - 找不到 Swift、SDK 或框架时，检查 `xcode-select -p` 及 Xcode 首次设置。若安装了多套 Xcode，可在当前终端设置 `DEVELOPER_DIR` 指向选定 Xcode 的 Contents/Developer。
 - 架构不符或找不到 Release 二进制时，核对原生工具链，检查 Cargo 配置是否自定义了 build.target 或输出路径。不要拿 debug 文件替代。
@@ -114,7 +114,7 @@ cargo --version
   unset NEARDESK_BIN RA_BIN CARGO_BUILD_TARGET CARGO_TARGET_DIR
   test "$(dpkg --print-architecture)" = amd64
   bash packaging/linux/package-deb.sh
-  deb=target/dist/neardesk_0.1.1_amd64.deb
+  deb=target/dist/NearDesk-0.1.1-linux-x64.deb
   dpkg-deb -I "$deb"
   dpkg-deb -c "$deb"
   dir=$(mktemp -d)

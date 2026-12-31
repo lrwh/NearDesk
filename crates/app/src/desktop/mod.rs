@@ -38,6 +38,7 @@ pub struct State {
     page: Page,
     dark: bool,
     advanced: bool,
+    scroll_to_updates: bool,
     pub(super) quality: crate::session::Quality,
     hide_cursor: bool,
     cas: bool,
@@ -47,6 +48,7 @@ pub struct State {
     pub clipboard: bool,
     system_clipboard: Option<arboard::Clipboard>,
     history: History,
+    updates: crate::update::Updates,
     job: Option<Job>,
     hostname: String,
     reveal: bool,
@@ -71,6 +73,7 @@ impl Default for State {
             page: Page::Home,
             dark: false,
             advanced: false,
+            scroll_to_updates: false,
             quality: Default::default(),
             hide_cursor: true,
             cas: true,
@@ -80,6 +83,7 @@ impl Default for State {
             clipboard: true,
             system_clipboard: None,
             history: Default::default(),
+            updates: Default::default(),
             job: None,
             hostname,
             reveal: false,
@@ -213,8 +217,17 @@ impl State {
                 self.page = page
             }
         }
-        if self.page != Page::Settings {
-            self.language_picker(ui, p, 14., h - 122.);
+        if matches!(
+            self.updates.phase,
+            crate::update::Phase::Ready(_) | crate::update::Phase::Available(_)
+        ) && button(
+            ui,
+            rect(ui, 14., h - 114., 164., 34.),
+            lang.text(Msg::UpdateReady),
+            BLUE,
+        ) {
+            self.page = Page::Settings;
+            self.scroll_to_updates = true;
         }
         icon(
             ui,
@@ -230,6 +243,7 @@ impl State {
 impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let p = Palette::new(self.ui.dark);
+        self.ui.updates.poll(&self.handle, ui.ctx());
         let t = self.frame_snapshot(ui.ctx());
         let connected = t.state == Status::Connected;
         if t.pending.is_some() {
@@ -245,7 +259,9 @@ impl eframe::App for Desktop {
                 self.ui.recorded = true;
                 if self.ui.history.remember(&self.opts.ticket).is_err() {
                     self.ui.notify(Msg::HistoryFailed)
-                } else if self.ui.history.entries.first().is_some_and(|e| e.saved) {
+                } else if self.ui.history.entries.first().is_some_and(|e| {
+                    e.ticket.is_some() && (e.saved || self.ui.updates.preferences.remember)
+                }) {
                     self.history_action(0, Action::Store, ui.ctx());
                 }
             }
@@ -277,7 +293,7 @@ impl eframe::App for Desktop {
                             ScrollArea::vertical()
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    ui.set_min_height(if self.ui.advanced { 538. } else { 460. });
+                                    ui.set_min_height(if self.ui.advanced { 710. } else { 629. });
                                     self.settings(ui, &p);
                                 });
                         }

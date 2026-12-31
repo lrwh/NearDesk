@@ -166,6 +166,65 @@ impl Desktop {
                 self.opts.synthetic = !self.opts.synthetic
             }
         }
+        self.update_settings(ui, p, if self.ui.advanced { 542. } else { 461. });
+    }
+
+    fn update_settings(&mut self, ui: &mut Ui, p: &Palette, y: f32) {
+        use crate::update::Phase;
+        let lang = self.ui.language;
+        let w = ui.max_rect().width();
+        let updates = &mut self.ui.updates;
+        let prefs = &mut updates.preferences;
+        let save = check(ui, y + 14., lang.text(Msg::AutoSave), prefs.remember, p);
+        let auto = check(ui, y + 47., lang.text(Msg::AutoDownload), prefs.auto, p);
+        if save || auto {
+            prefs.remember ^= save;
+            prefs.auto ^= auto;
+            if prefs.save().is_err() {
+                prefs.remember ^= save;
+                prefs.auto ^= auto;
+                self.ui.notify(Msg::SavePrefs);
+                return;
+            }
+        }
+        let r = rect(ui, 0., y + 70., w, 90.);
+        fill(ui, r, 12., p.card);
+        let (text, action) = match &updates.phase {
+            Phase::Idle => (lang.text(Msg::Updates).to_owned(), Some(Msg::CheckNow)),
+            Phase::Checking => (lang.text(Msg::Checking).to_owned(), None),
+            Phase::Current => (lang.text(Msg::Current).to_owned(), Some(Msg::CheckNow)),
+            Phase::Failed => (lang.text(Msg::FailedUpdate).to_owned(), Some(Msg::CheckNow)),
+            Phase::Available(pkg) => (format!("NearDesk {}", pkg.version), Some(Msg::Download)),
+            Phase::Downloading => (lang.text(Msg::Downloading).to_owned(), None),
+            Phase::Ready(_) if self.session.is_some() => {
+                (lang.text(Msg::InstallIdle).to_owned(), None)
+            }
+            Phase::Ready(pkg) => (format!("NearDesk {}", pkg.version), Some(Msg::Install)),
+            Phase::Opening => (lang.text(Msg::Opening).to_owned(), None),
+            Phase::Opened => (lang.text(Msg::Opened).to_owned(), Some(Msg::CheckNow)),
+        };
+        label(ui, 14., y + 94., text, 15., p.text);
+        label(ui, 14., y + 120., lang.text(Msg::InstallHelp), 12., p.sub);
+        let link = rect(ui, 14., y + 131., 115., 22.);
+        if hit(ui, link, "releases").clicked() {
+            ui.ctx().open_url(OpenUrl::new_tab(
+                "https://github.com/lrwh/NearDesk/releases/latest",
+            ));
+        }
+        label(ui, 14., y + 142., "GitHub Releases", 12., p.accent);
+        if let Some(action) = action
+            && button(
+                ui,
+                rect(ui, w - 172., y + 94., 158., 38.),
+                lang.text(action),
+                BLUE,
+            )
+        {
+            updates.run(&self.handle, ui.ctx());
+        }
+        if std::mem::take(&mut self.ui.scroll_to_updates) {
+            ui.scroll_to_rect(r, None);
+        }
     }
     fn recent_dial(&mut self, raw: String, ctx: &Context) {
         if !self
@@ -249,7 +308,7 @@ impl Desktop {
                 self.ui.history.entries[i].saved = true;
                 if self.ui.history.save().is_err() {
                     self.ui.notify(Msg::Partial);
-                } else {
+                } else if self.ui.page == Page::History && self.session.is_none() {
                     self.ui.notify(Msg::Saved);
                 }
             }
@@ -268,6 +327,8 @@ impl Desktop {
             51.,
             if self.ui.job.is_some() {
                 lang.text(Msg::Reading)
+            } else if !self.ui.updates.preferences.remember {
+                lang.text(Msg::PrivateHistory)
             } else {
                 lang.text(Msg::HistoryHint)
             },
@@ -317,22 +378,32 @@ impl Desktop {
                     p.sub,
                 );
                 label(ui, 16., 84., &e.timestamp, 12., p.sub);
+                let available = e.can_reconnect();
+                let primary = rect(ui, w - 161., 12., 145., 32.);
                 if button(
                     ui,
-                    rect(ui, w - 219., 12., 94., 32.),
-                    lang.text(Msg::Connect),
+                    primary,
+                    lang.text(if available { Msg::Connect } else { Msg::Update }),
                     BLUE,
                 ) {
-                    request = Some((i, Action::Connect));
+                    if available {
+                        request = Some((i, Action::Connect));
+                    } else {
+                        update = Some(i);
+                    }
                 }
-                let update_rect = rect(ui, w - 114., 12., 102., 32.);
-                if hit(ui, update_rect, "update")
-                    .on_hover_text(lang.text(Msg::UpdateHint))
-                    .clicked()
-                {
-                    update = Some(i);
+                if available {
+                    let replace = rect(ui, w - 218., 12., 42., 32.);
+                    if tool(
+                        ui,
+                        replace,
+                        lang.text(Msg::UpdateHint),
+                        Icon::Refresh,
+                        p.accent,
+                    ) {
+                        update = Some(i);
+                    }
                 }
-                centered(ui, update_rect, lang.text(Msg::Update), 13., p.accent);
                 if e.saved || e.ticket.is_some() {
                     let b = rect(ui, w - 219., 57., 94., 32.);
                     if hit(ui, b, "store").clicked() {
