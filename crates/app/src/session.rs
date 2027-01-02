@@ -70,6 +70,7 @@ pub struct SessionTelemetry {
     decision: Option<Option<bool>>,
     changed: Arc<tokio::sync::Notify>,
     pub session_nonce: u64,
+    redaction_counter: u64,
     pub redaction_required: Option<(u64, u64)>,
     redaction_acked: Option<(u64, u64)>,
     redact_notify: Arc<tokio::sync::Notify>,
@@ -135,6 +136,7 @@ impl Default for SessionTelemetry {
             decision: None,
             changed: Default::default(),
             session_nonce: 0,
+            redaction_counter: 0,
             redaction_required: None,
             redaction_acked: None,
             redact_notify: Default::default(),
@@ -852,9 +854,8 @@ async fn run_host_peer_loop(
         anyhow::ensure!(!t.stopped, "stopped");
         t.control = control;
         t.host_epoch = rand::random();
-        let next_seq = t
-            .redaction_required
-            .map_or(1, |(_, s)| s.wrapping_add(1).max(1));
+        t.redaction_counter = t.redaction_counter.wrapping_add(1).max(1);
+        let next_seq = t.redaction_counter;
         let nonce = t.session_nonce;
         t.redaction_required = Some((nonce, next_seq));
         t.redaction_acked = None;
@@ -2785,20 +2786,41 @@ mod tests {
 
         // 2. Wrong session_nonce ack is ignored; matching (session_nonce, seq) lets session proceed.
         host.telemetry.lock().redaction_timeout = Duration::from_secs(2);
-        let client = dial_with_password(ticket, Some("GatePass!9".into()), false);
+        let client = dial_with_password(ticket.clone(), Some("GatePass!9".into()), false);
         until(|| host.snapshot().redaction_required.is_some()).await;
-        let (nonce, seq) = host.snapshot().redaction_required.unwrap();
+        let (nonce, seq1) = host.snapshot().redaction_required.unwrap();
         assert_eq!(nonce, host.snapshot().session_nonce);
-        host.ack_redaction(nonce ^ 1, seq);
+        assert!(seq1 >= 2); // monotonic across prior rejected handshake #1
+        host.ack_redaction(nonce ^ 1, seq1);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!host.snapshot().capturer_created);
-        host.ack_redaction(nonce, seq);
+        host.ack_redaction(nonce, seq1);
         until(|| {
             client.snapshot().state == ConnectionState::Connected && client.snapshot().control
         })
         .await;
         assert!(host.snapshot().capturer_created);
         client.disconnect();
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 3. Rapid reconnect on the same listener gets a strictly higher seq (never resets to 1);
+        // a delayed ack for seq1 must never satisfy handshake #3.
+        host.telemetry.lock().capturer_created = false;
+        let client2 = dial_with_password(ticket, Some("GatePass!9".into()), false);
+        until(|| host.snapshot().redaction_required.is_some()).await;
+        let (nonce2, seq2) = host.snapshot().redaction_required.unwrap();
+        assert_eq!(nonce2, nonce);
+        assert!(seq2 > seq1);
+        host.ack_redaction(nonce, seq1); // stale delayed ack from previous peer
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!host.snapshot().capturer_created);
+        host.ack_redaction(nonce, seq2);
+        until(|| {
+            client2.snapshot().state == ConnectionState::Connected && client2.snapshot().control
+        })
+        .await;
+        assert!(host.snapshot().capturer_created);
+        client2.disconnect();
         host.disconnect();
         Ok(())
     }

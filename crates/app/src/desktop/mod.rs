@@ -65,7 +65,7 @@ pub struct State {
     password_modal: bool,
     focus_client_password: bool,
     was_password_locked: bool,
-    presented_redaction: Option<(u64, u64)>,
+    presented_redaction: Option<(u64, u64, u64)>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -516,9 +516,10 @@ impl Desktop {
             && (t.pending.is_some() || !matches!(t.state, Status::Idle | Status::HostingWaiting))
     }
     /// Two-frame presentation handshake for the capture redaction gate:
-    /// Frame 1 paints the redacted UI, records `(nonce, seq)` and requests a repaint;
-    /// Frame 2 confirms Frame 1 has been submitted/presented and still matches the live
-    /// session before calling `ack_redaction(nonce, seq)`.
+    /// Frame 1 (`!will_discard()`) paints the redacted UI, records `(nonce, seq, frame_nr)`
+    /// and requests a repaint; only a subsequent non-discarded frame with
+    /// `cumulative_frame_nr() > frame_nr` calls `ack_redaction(nonce, seq)` so egui
+    /// multi-pass layouts within the same frame never ack prematurely.
     fn advance_redaction_ack(&mut self, ctx: &Context, t: &SessionTelemetry) {
         let Some((nonce, seq)) = t.redaction_required else {
             self.ui.presented_redaction = None;
@@ -536,13 +537,25 @@ impl Desktop {
             self.ui.presented_redaction = None;
             return;
         }
-        if self.ui.presented_redaction == Some((nonce, seq)) {
-            if let Some(active) = &self.session {
-                active.ack_redaction(nonce, seq);
-            }
-        } else {
-            self.ui.presented_redaction = Some((nonce, seq));
+        if ctx.will_discard() {
             ctx.request_repaint();
+            return;
+        }
+        let frame_nr = ctx.cumulative_frame_nr();
+        match self.ui.presented_redaction {
+            Some((n, s, recorded_frame)) if n == nonce && s == seq => {
+                if frame_nr > recorded_frame {
+                    if let Some(active) = &self.session {
+                        active.ack_redaction(nonce, seq);
+                    }
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+            _ => {
+                self.ui.presented_redaction = Some((nonce, seq, frame_nr));
+                ctx.request_repaint();
+            }
         }
     }
     fn host_password_locked_live(&self) -> bool {
@@ -1745,7 +1758,9 @@ mod standby_tests {
         assert!(!host.ui.show_host_password);
         assert!(!host.ui.reveal && !host.ui.password_modal);
 
-        // Two-frame presentation handshake: frame 1 records without acking, frame 2 acks.
+        // Two-frame presentation handshake guarded by cumulative_frame_nr() and !will_discard():
+        // Repeated passes within the same frame (and discarded passes) must never ack early;
+        // only advancing to a later non-discarded frame acks matching (nonce, 1).
         let nonce = host.session.as_ref().unwrap().snapshot().session_nonce;
         host.session
             .as_ref()
@@ -1754,11 +1769,38 @@ mod standby_tests {
             .lock()
             .redaction_required = Some((nonce, 1));
         t.redaction_required = Some((nonce, 1));
-        host.advance_redaction_ack(&ctx, &t);
-        assert_eq!(host.ui.presented_redaction, Some((nonce, 1)));
+
+        // Real egui multi-pass frame: pass 1 is discarded (must neither record nor ack),
+        // pass 2 in the same frame records frame_nr and repeated calls still must not ack.
+        let mut passes = 0;
+        let mut frame_1 = 0;
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            passes += 1;
+            if passes == 1 {
+                ui.ctx().request_discard("layout pass");
+                assert!(ui.ctx().will_discard());
+                host.advance_redaction_ack(ui.ctx(), &t);
+                assert!(host.ui.presented_redaction.is_none());
+                assert!(!host.session.as_ref().unwrap().is_redaction_acked(nonce, 1));
+            } else {
+                assert!(!ui.ctx().will_discard());
+                frame_1 = ui.ctx().cumulative_frame_nr();
+                host.advance_redaction_ack(ui.ctx(), &t);
+                host.advance_redaction_ack(ui.ctx(), &t);
+                host.advance_redaction_ack(ui.ctx(), &t);
+            }
+        });
+        assert_eq!(passes, 2);
+        assert_eq!(host.ui.presented_redaction, Some((nonce, 1, frame_1)));
         assert!(!host.session.as_ref().unwrap().is_redaction_acked(nonce, 1));
-        // Frame 2 acks matching (nonce, 1) after Frame 1 has been submitted/presented.
-        host.advance_redaction_ack(&ctx, &t);
+
+        // Next non-discarded frame (cumulative_frame_nr > frame_1) acks matching (nonce, 1).
+        let mut frame_2 = 0;
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            frame_2 = ui.ctx().cumulative_frame_nr();
+            host.advance_redaction_ack(ui.ctx(), &t);
+        });
+        assert!(frame_2 > frame_1);
         assert!(host.session.as_ref().unwrap().is_redaction_acked(nonce, 1));
         host.stop(&ctx);
     }
