@@ -69,6 +69,9 @@ pub struct SessionTelemetry {
     client_epoch: u64,
     decision: Option<Option<bool>>,
     changed: Arc<tokio::sync::Notify>,
+    pub redact_seq: u64,
+    redact_acked: u64,
+    redact_notify: Arc<tokio::sync::Notify>,
     stopped: bool,
     pub local_id: String,
     #[cfg(test)]
@@ -126,6 +129,9 @@ impl Default for SessionTelemetry {
             client_epoch: 1,
             decision: None,
             changed: Default::default(),
+            redact_seq: 0,
+            redact_acked: 0,
+            redact_notify: Default::default(),
             stopped: false,
             local_id: String::new(),
             #[cfg(test)]
@@ -276,6 +282,13 @@ impl SessionTelemetry {
 }
 
 impl ActiveSession {
+    pub fn ack_redacted(&self, seq: u64) {
+        let mut t = self.telemetry.lock();
+        if seq > t.redact_acked {
+            t.redact_acked = seq;
+            t.redact_notify.notify_waiters();
+        }
+    }
     pub fn answer(&self, id: u64, allow: Option<bool>) {
         let mut t = self.telemetry.lock();
         if t.pending.as_ref().is_some_and(|p| p.0 == id) {
@@ -403,6 +416,7 @@ impl ActiveSession {
         t.ticket = None;
         t.relay_ready = false;
         t.changed.notify_one();
+        t.redact_notify.notify_waiters();
         drop(t);
         let _ = self.shutdown_tx.send(true);
     }
@@ -610,6 +624,32 @@ async fn await_consent(telemetry: &Mutex<SessionTelemetry>, limit: Duration) -> 
     .flatten()
 }
 
+/// Waits briefly for the desktop UI to paint one redacted frame (hiding any
+/// sensitive password fields/modals) before real screen capture begins.
+async fn wait_for_ui_redaction(
+    telemetry: &Mutex<SessionTelemetry>,
+    seq: u64,
+    limit: Duration,
+) -> bool {
+    let notify = telemetry.lock().redact_notify.clone();
+    tokio::time::timeout(limit, async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let t = telemetry.lock();
+                if t.stopped || t.redact_acked >= seq {
+                    return t.redact_acked >= seq;
+                }
+            }
+            notified.await;
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn release_input<I: neardesk_input::InputInjector>(injector: Option<&mut SafeInputInjector<I>>) {
     if let Some(inj) = injector
         && inj.release_all_modifiers().is_err()
@@ -776,11 +816,21 @@ async fn run_host_peer_loop(
         };
         (changed, control)
     };
-    {
+    let redact_seq = {
         let mut t = telemetry.lock();
         anyhow::ensure!(!t.stopped, "stopped");
         t.control = control;
         t.host_epoch = rand::random();
+        t.redact_seq = t.redact_seq.wrapping_add(1).max(1);
+        t.redact_seq
+    };
+    on_repaint();
+    if !opts.force_synthetic {
+        tokio::select! {
+            _ = shutdown_rx.changed() => return Ok(()),
+            _ = conn.closed() => return Ok(()),
+            _ = wait_for_ui_redaction(&telemetry, redact_seq, Duration::from_millis(150)) => {}
+        }
     }
     let options = opts.clone();
     let peer = req.capabilities.clone();
@@ -2618,6 +2668,30 @@ mod tests {
                 RecordedAction::Key(ControlLeft, false)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn ui_redaction_gate_waits_for_ack_and_bounds_timeout() {
+        let active = ActiveSession {
+            telemetry: Default::default(),
+            control_tx: None,
+            shutdown_tx: watch::channel(false).0,
+        };
+        // Timeout path returns false without hanging when UI never paints.
+        assert!(!wait_for_ui_redaction(&active.telemetry, 1, Duration::from_millis(20)).await);
+
+        // Ack path wakes immediately once UI confirms redaction frame painted.
+        let tel = active.telemetry.clone();
+        let waiter =
+            tokio::spawn(
+                async move { wait_for_ui_redaction(&tel, 2, Duration::from_secs(2)).await },
+            );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        active.ack_redacted(1); // older seq does not satisfy seq=2
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!waiter.is_finished());
+        active.ack_redacted(2);
+        assert!(waiter.await.unwrap());
     }
 
     #[tokio::test]

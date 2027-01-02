@@ -244,21 +244,29 @@ impl Desktop {
             input_epoch: 0,
         }
     }
-    fn clear_client_password(&mut self) {
+    fn clear_client_password(&mut self, ctx: Option<&egui::Context>) {
         self.opts.password.clear();
         self.password_device = None;
+        self.ui.reset_client_password_editor(ctx);
     }
-    fn bind_client_password(&mut self, ticket: &str, password: Option<String>) {
+    fn bind_client_password(
+        &mut self,
+        ticket: &str,
+        password: Option<String>,
+        ctx: Option<&egui::Context>,
+    ) {
+        self.ui.reset_client_password_editor(ctx);
         if let Some(pwd) = password.filter(|p| !p.is_empty())
             && let Some(dev) = history::device(ticket.trim())
         {
             self.opts.password = pwd;
             self.password_device = Some(dev);
         } else {
-            self.clear_client_password();
+            self.opts.password.clear();
+            self.password_device = None;
         }
     }
-    fn bound_client_password(&mut self) -> Option<String> {
+    fn bound_client_password(&mut self, ctx: Option<&egui::Context>) -> Option<String> {
         if self.opts.password.is_empty() {
             self.password_device = None;
             return None;
@@ -267,7 +275,7 @@ impl Desktop {
         if target.is_some() && target == self.password_device {
             Some(self.opts.password.clone())
         } else {
-            self.clear_client_password();
+            self.clear_client_password(ctx);
             None
         }
     }
@@ -295,23 +303,25 @@ impl Desktop {
                 self.refreshing = false;
             }
             self.opts.ticket = self.opts.ticket.trim().to_owned();
-            client_password = self.bound_client_password();
+            client_password = self.bound_client_password(Some(ctx));
         } else if self.session.is_some() {
             return;
         }
+        let mut password_reload_failed = false;
         let host_identity = if mode == Mode::Host {
             let Some(identity) = self.try_acquire_identity() else {
                 self.ui.notify(language::Msg::LoadFailed);
                 return;
             };
-            if identity.access_password.reload().is_err() {
-                self.ui.notify(language::Msg::PasswordStorageError);
-            }
+            password_reload_failed = identity.access_password.reload().is_err();
             Some(identity)
         } else {
             None
         };
-        self.ui.begin(mode);
+        self.ui.begin(mode, Some(ctx));
+        if password_reload_failed {
+            self.ui.notify(language::Msg::PasswordStorageError);
+        }
         let ctx = ctx.clone();
         let repaint = Arc::new(move || ctx.request_repaint());
         let o = &self.opts;

@@ -277,6 +277,7 @@ messages! {
     PasswordStorageError => "Access password storage unavailable. Check configuration permissions.", "访问密码存储不可用，请检查配置目录权限或文件状态";
     PasswordUnavailable => "Unavailable", "不可用";
     StoreRolledBack => "Could not save history. Reverted the new credential store entry.", "历史保存失败，已回滚本次系统凭据写入";
+    RollbackFailed => "History save and vault rollback both failed. Unlock the vault and choose Forget.", "历史保存与凭据回滚均失败，请解锁凭据库后点击忘记重试";
 }
 impl Language {
     pub fn countdown(self, seconds: u32) -> String {

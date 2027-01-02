@@ -429,7 +429,7 @@ impl Desktop {
                 .frame(Frame::NONE),
         );
         if edit.changed() {
-            self.clear_client_password();
+            self.clear_client_password(Some(ui.ctx()));
         }
         outline(ui, r, 10., if edit.has_focus() { BLUE } else { p.edge });
         if tool(
@@ -442,7 +442,7 @@ impl Desktop {
             match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 Ok(text) => {
                     self.opts.ticket = text.trim().to_owned();
-                    self.clear_client_password();
+                    self.clear_client_password(Some(ui.ctx()));
                 }
                 Err(_) => self.ui.notify(Msg::EmptyClipboard),
             }
@@ -457,17 +457,23 @@ impl Desktop {
             )
         {
             self.opts.ticket.clear();
-            self.clear_client_password();
+            self.clear_client_password(Some(ui.ctx()));
         }
 
-        // Optional client access password input row.
+        // Optional client access password input row (disabled & redacted while a
+        // host peer is connecting, awaiting approval, or connected).
         let py = iy + ih + 8.;
         let ph = if compact { 34. } else { 36. };
         let pr = rect(ui, 0., py, w, ph);
-        let pwd_edit = ui.put(
+        let mut pwd_child = ui.new_child(UiBuilder::new().max_rect(pr));
+        if pw_locked {
+            pwd_child.disable();
+        }
+        let pwd_edit = pwd_child.put(
             pr.shrink2(vec2(12., 3.)).with_max_x(pr.right() - 72.),
             TextEdit::singleline(&mut self.opts.password)
-                .password(!self.ui.show_client_password)
+                .id(Id::new(("client_password", self.ui.client_password_epoch)))
+                .password(pw_locked || !self.ui.show_client_password)
                 .char_limit(access_password::MAX_PASSWORD_CHARS)
                 .hint_text(lang.text(Msg::ClientPasswordHint))
                 .font(FontId::proportional(13.))
@@ -479,42 +485,48 @@ impl Desktop {
                 .then(|| crate::history::device(self.opts.ticket.trim()))
                 .flatten();
         }
-        if std::mem::take(&mut self.ui.focus_client_password) {
+        if !pw_locked && std::mem::take(&mut self.ui.focus_client_password) {
             pwd_edit.request_focus();
         }
         outline(
             ui,
             pr,
             10.,
-            if pwd_edit.has_focus() { BLUE } else { p.edge },
-        );
-        if tool(
-            ui,
-            rect(ui, w - 38., py + (ph - 30.) * 0.5, 32., 30.),
-            lang.text(if self.ui.show_client_password {
-                Msg::HidePassword
+            if !pw_locked && pwd_edit.has_focus() {
+                BLUE
             } else {
-                Msg::ShowPassword
-            }),
-            if self.ui.show_client_password {
-                Icon::Hide
-            } else {
-                Icon::Eye
+                p.edge
             },
-            p.sub,
-        ) {
-            self.ui.show_client_password = !self.ui.show_client_password;
-        }
-        if !self.opts.password.is_empty()
-            && tool(
+        );
+        if !pw_locked {
+            if tool(
                 ui,
-                rect(ui, w - 70., py + (ph - 30.) * 0.5, 30., 30.),
-                lang.text(Msg::Clear),
-                Icon::Clear,
+                rect(ui, w - 38., py + (ph - 30.) * 0.5, 32., 30.),
+                lang.text(if self.ui.show_client_password {
+                    Msg::HidePassword
+                } else {
+                    Msg::ShowPassword
+                }),
+                if self.ui.show_client_password {
+                    Icon::Hide
+                } else {
+                    Icon::Eye
+                },
                 p.sub,
-            )
-        {
-            self.clear_client_password();
+            ) {
+                self.ui.show_client_password = !self.ui.show_client_password;
+            }
+            if !self.opts.password.is_empty()
+                && tool(
+                    ui,
+                    rect(ui, w - 70., py + (ph - 30.) * 0.5, 30., 30.),
+                    lang.text(Msg::Clear),
+                    Icon::Clear,
+                    p.sub,
+                )
+            {
+                self.clear_client_password(Some(ui.ctx()));
+            }
         }
 
         let connect = rect(ui, w - 128., iy, 128., ih);

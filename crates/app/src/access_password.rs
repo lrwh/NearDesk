@@ -33,12 +33,32 @@ pub enum PasswordValidationError {
     InvalidChars,
 }
 
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 /// Validates a newly configured host access password (6–64 visible characters,
-/// at most 128 UTF-8 bytes, no whitespace or control characters).
+/// at most 128 UTF-8 bytes, no whitespace, control, or invisible format characters).
 pub fn validate_new_password(password: &str) -> Result<(), PasswordValidationError> {
     if password
         .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
+        .any(|c| c.is_control() || c.is_whitespace() || is_invisible_format_char(c))
     {
         return Err(PasswordValidationError::InvalidChars);
     }
@@ -512,12 +532,36 @@ fn open_no_follow(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut opts = File::options();
     opts.read(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    opts.custom_flags(0x20000); // O_NOFOLLOW on Linux x86_64
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
-    #[cfg(target_os = "macos")]
-    opts.custom_flags(0x0100); // O_NOFOLLOW on macOS
+    // Exact OS/architecture O_NOFOLLOW | O_NONBLOCK flags (verified against libc):
+    // O_NOFOLLOW rejects symlinks atomically with ELOOP; O_NONBLOCK prevents
+    // hanging if an attacker replaces the path with a named pipe (FIFO).
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+        )
+    ))]
+    opts.custom_flags(0o400_000 | 0o4_000);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc64"
+        )
+    ))]
+    opts.custom_flags(0o100_000 | 0o4_000);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    opts.custom_flags(0x0100 | 0x0004);
     opts.open(path)
 }
 
@@ -690,7 +734,18 @@ mod tests {
             validate_new_password(&"你".repeat(43)), // 129 UTF-8 bytes
             Err(PasswordValidationError::TooLong)
         );
-        for bad in ["abc def", " abc123", "abc123 ", "abc\x00123", "abc\n123"] {
+        for bad in [
+            "abc def",
+            " abc123",
+            "abc123 ",
+            "abc\x00123",
+            "abc\n123",
+            "abc\u{200B}123",
+            "abc\u{200F}123",
+            "abc\u{202E}123",
+            "\u{FEFF}abc123",
+            "abc\u{00AD}123",
+        ] {
             assert_eq!(
                 validate_new_password(bad),
                 Err(PasswordValidationError::InvalidChars)
@@ -820,10 +875,19 @@ mod tests {
             let other = dir.path().join("other.json");
             fs::write(&other, b"unchanged")?;
             std::os::unix::fs::symlink(&other, &path)?;
-            assert!(AccessPasswordStore::open(Some(path.clone())).is_err());
+            let err = AccessPasswordStore::open(Some(path.clone())).unwrap_err();
+            #[cfg(target_os = "linux")]
+            assert_eq!(err.raw_os_error(), Some(40)); // ELOOP via O_NOFOLLOW
             fs::remove_file(&path)?;
             fs::hard_link(&other, &path)?;
             assert!(AccessPasswordStore::open(Some(path.clone())).is_err());
+            fs::remove_file(&path)?;
+            // Named pipe (FIFO) must fail immediately without blocking (O_NONBLOCK + is_file).
+            let status = std::process::Command::new("mkfifo").arg(&path).status()?;
+            assert!(status.success());
+            let started = Instant::now();
+            assert!(AccessPasswordStore::open(Some(path.clone())).is_err());
+            assert!(started.elapsed() < Duration::from_millis(500));
             assert_eq!(fs::read(&other)?, b"unchanged");
         }
         Ok(())

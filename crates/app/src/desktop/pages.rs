@@ -254,13 +254,13 @@ impl Desktop {
             self.ui.notify(Msg::EndFirst);
             return;
         }
-        self.bind_client_password(&raw, password);
+        self.bind_client_password(&raw, password, Some(ctx));
         self.opts.ticket = raw;
         self.start(Mode::Client, ctx);
     }
-    fn prefill_for_password(&mut self, raw: String) {
+    fn prefill_for_password(&mut self, raw: String, ctx: &Context) {
         self.opts.ticket = raw;
-        self.clear_client_password();
+        self.clear_client_password(Some(ctx));
         self.ui.page = Page::Home;
         self.ui.focus_client_password = true;
         self.ui.notify(Msg::PasswordPrefilled);
@@ -284,7 +284,7 @@ impl Desktop {
         }
         if action == Action::LoadForPassword {
             if let Some(raw) = e.ticket.clone().filter(|r| e.matches(r)) {
-                self.prefill_for_password(raw);
+                self.prefill_for_password(raw, ctx);
                 return;
             }
             if !e.saved {
@@ -293,7 +293,7 @@ impl Desktop {
             }
         }
         if !e.saved && matches!(action, Action::Remove | Action::Forget) {
-            self.clear_recent(i, action);
+            self.clear_recent(i, action, Some(ctx));
             return;
         }
         let Some(id) = e.device.clone() else { return };
@@ -308,10 +308,10 @@ impl Desktop {
         self.ui.job = Some(Job::start(id, action, cred));
         ctx.request_repaint();
     }
-    fn clear_recent(&mut self, i: usize, action: Action) {
+    fn clear_recent(&mut self, i: usize, action: Action, ctx: Option<&Context>) {
         if self.ui.history.entries[i].matches(&self.opts.ticket) {
             self.opts.ticket.clear();
-            self.clear_client_password();
+            self.clear_client_password(ctx);
         }
         let e = &mut self.ui.history.entries[i];
         e.saved = false;
@@ -340,6 +340,18 @@ impl Desktop {
             Ok(value) => value,
         };
         if job.action == Action::RollbackStore {
+            if result.is_err() {
+                if let Some(e) = self
+                    .ui
+                    .history
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.device.as_ref() == Some(&job.id))
+                {
+                    e.saved = true;
+                }
+                self.ui.notify(Msg::RollbackFailed);
+            }
             return;
         }
         let Some(i) = self
@@ -366,7 +378,7 @@ impl Desktop {
                 e.ticket = Some(cred.ticket.clone());
                 e.password = cred.password.clone();
                 e.has_password = cred.password.is_some();
-                self.prefill_for_password(cred.ticket);
+                self.prefill_for_password(cred.ticket, ctx);
             }
             (Action::Connect | Action::LoadForPassword | Action::RefreshWithTicket, Ok(_)) => (),
             (Action::Store, Ok(stored)) => {
@@ -390,7 +402,7 @@ impl Desktop {
                     self.ui.notify(Msg::Saved);
                 }
             }
-            (action, Ok(_)) => self.clear_recent(i, action),
+            (action, Ok(_)) => self.clear_recent(i, action, Some(ctx)),
             (Action::Connect | Action::LoadForPassword | Action::RefreshWithTicket, Err(_)) => {
                 self.ui.notify(Msg::ReadFailed)
             }
@@ -545,7 +557,6 @@ impl Desktop {
                     let trimmed = raw.trim().to_owned();
                     let e = &self.ui.history.entries[i];
                     if e.saved
-                        && e.has_password
                         && e.password.is_none()
                         && let Some(id) = e.device.clone()
                     {

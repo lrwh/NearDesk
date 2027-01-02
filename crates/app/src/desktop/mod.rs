@@ -58,10 +58,13 @@ pub struct State {
     message: Option<(Msg, Instant)>,
     panel: PanelKind,
     host_password_draft: String,
+    host_password_epoch: u64,
+    client_password_epoch: u64,
     show_host_password: bool,
     show_client_password: bool,
     password_modal: bool,
     focus_client_password: bool,
+    was_password_locked: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -98,15 +101,35 @@ impl Default for State {
             message: None,
             panel: PanelKind::Closed,
             host_password_draft: String::new(),
+            host_password_epoch: 0,
+            client_password_epoch: 0,
             show_host_password: false,
             show_client_password: false,
             password_modal: false,
             focus_client_password: false,
+            was_password_locked: false,
         }
     }
 }
 impl State {
-    pub fn begin(&mut self, mode: Mode) {
+    pub(super) fn reset_client_password_editor(&mut self, ctx: Option<&Context>) {
+        if let Some(ctx) = ctx {
+            let id = Id::new(("client_password", self.client_password_epoch));
+            TextEdit::store_state(ctx, id, Default::default());
+        }
+        self.client_password_epoch = self.client_password_epoch.wrapping_add(1);
+        self.show_client_password = false;
+    }
+    pub(super) fn reset_host_password_editor(&mut self, ctx: Option<&Context>) {
+        if let Some(ctx) = ctx {
+            let id = Id::new(("host_password_draft", self.host_password_epoch));
+            TextEdit::store_state(ctx, id, Default::default());
+        }
+        self.host_password_draft.clear();
+        self.host_password_epoch = self.host_password_epoch.wrapping_add(1);
+        self.show_host_password = false;
+    }
+    pub fn begin(&mut self, mode: Mode, ctx: Option<&Context>) {
         self.host = mode == Mode::Host;
         self.recorded = false;
         self.connection = Default::default();
@@ -115,8 +138,8 @@ impl State {
         self.message = None;
         self.panel = PanelKind::Closed;
         self.password_modal = false;
-        self.host_password_draft.clear();
-        self.show_host_password = false;
+        self.was_password_locked = false;
+        self.reset_host_password_editor(ctx);
         self.show_client_password = false;
     }
     pub(super) fn notify(&mut self, text: Msg) {
@@ -230,8 +253,7 @@ impl State {
             label(ui, 57., 238. + i as f32 * 52., text, 15., color);
             if a.clicked() {
                 if self.page != page {
-                    self.host_password_draft.clear();
-                    self.show_host_password = false;
+                    self.reset_host_password_editor(Some(ui.ctx()));
                     self.password_modal = false;
                 }
                 self.page = page
@@ -267,14 +289,24 @@ impl eframe::App for Desktop {
         let t = self.frame_snapshot(ui.ctx());
         let connected = t.state == Status::Connected;
         let password_locked = self.host_password_locked(&t);
-        if t.pending.is_some() {
-            self.ui.reveal = false;
-        }
         if password_locked {
+            self.ui.reveal = false;
             self.ui.password_modal = false;
-            self.ui.host_password_draft.clear();
-            self.ui.show_host_password = false;
+            if !self.ui.was_password_locked
+                || !self.ui.host_password_draft.is_empty()
+                || self.ui.show_host_password
+            {
+                self.ui.reset_host_password_editor(Some(ui.ctx()));
+            }
+            if !self.ui.was_password_locked
+                || !self.opts.password.is_empty()
+                || self.password_device.is_some()
+                || self.ui.show_client_password
+            {
+                self.clear_client_password(Some(ui.ctx()));
+            }
         }
+        self.ui.was_password_locked = password_locked;
         if self.refreshing && t.ticket.is_some() {
             self.refreshing = false;
             self.ui.notify(Msg::Refreshed);
@@ -283,7 +315,7 @@ impl eframe::App for Desktop {
         if !self.ui.host && self.session.is_some() {
             if connected && !self.ui.recorded {
                 self.ui.recorded = true;
-                let pwd = self.bound_client_password();
+                let pwd = self.bound_client_password(Some(ui.ctx()));
                 if self
                     .ui
                     .history
@@ -339,6 +371,12 @@ impl eframe::App for Desktop {
                 self.refresh_code(ui);
             }
             self.notice(ui);
+            if password_locked
+                && t.redact_seq > 0
+                && let Some(active) = &self.session
+            {
+                active.ack_redacted(t.redact_seq);
+            }
         }
     }
 }
@@ -411,23 +449,23 @@ impl Desktop {
                 Msg::IdentityFailed
             } else if e == "expired ticket" {
                 self.opts.ticket.clear();
-                self.clear_client_password();
+                self.clear_client_password(Some(ctx));
                 Msg::Expired
             } else if e == "access denied" {
                 Msg::Denied
             } else if e == "wrong password" {
-                self.clear_client_password();
+                self.clear_client_password(Some(ctx));
                 self.ui.page = Page::Home;
                 self.ui.focus_client_password = true;
                 Msg::WrongPassword
             } else if e == "password disabled" {
-                self.clear_client_password();
+                self.clear_client_password(Some(ctx));
                 self.ui.page = Page::Home;
                 Msg::PasswordDisabled
             } else if e == "too many attempts" {
                 Msg::TooManyAttempts
             } else if e == "password unsupported" {
-                self.clear_client_password();
+                self.clear_client_password(Some(ctx));
                 self.ui.page = Page::Home;
                 Msg::PasswordUnsupported
             } else if e == "missing relay" {
@@ -456,9 +494,9 @@ impl Desktop {
         self.input = Default::default();
         self.ui.reveal = false;
         self.ui.password_modal = false;
-        self.ui.host_password_draft.clear();
-        self.ui.show_host_password = false;
-        self.clear_client_password();
+        self.ui.was_password_locked = false;
+        self.ui.reset_host_password_editor(Some(ctx));
+        self.clear_client_password(Some(ctx));
         if std::mem::take(&mut self.resume_host_after_client) {
             self.start(Mode::Host, ctx);
         }
@@ -476,13 +514,13 @@ impl Desktop {
     pub(super) fn host_password_locked(&self, t: &SessionTelemetry) -> bool {
         self.ui.host
             && self.session.is_some()
-            && (t.state == Status::Connected || t.pending.is_some())
+            && (t.pending.is_some() || !matches!(t.state, Status::Idle | Status::HostingWaiting))
     }
     fn host_password_locked_live(&self) -> bool {
         self.ui.host
             && self.session.as_ref().is_some_and(|s| {
                 let t = s.snapshot();
-                t.state == Status::Connected || t.pending.is_some()
+                t.pending.is_some() || !matches!(t.state, Status::Idle | Status::HostingWaiting)
             })
     }
     pub(super) fn host_password_status(&self) -> access_password::AccessPasswordStatus {
@@ -513,8 +551,7 @@ impl Desktop {
     pub(super) fn save_host_password(&mut self) {
         if self.host_password_locked_live() {
             self.ui.password_modal = false;
-            self.ui.host_password_draft.clear();
-            self.ui.show_host_password = false;
+            self.ui.reset_host_password_editor(None);
             self.ui.notify(Msg::PasswordLockedSharing);
             return;
         }
@@ -540,8 +577,7 @@ impl Desktop {
     pub(super) fn toggle_host_password(&mut self, open_modal_if_unset: bool) {
         if self.host_password_locked_live() {
             self.ui.password_modal = false;
-            self.ui.host_password_draft.clear();
-            self.ui.show_host_password = false;
+            self.ui.reset_host_password_editor(None);
             self.ui.notify(Msg::PasswordLockedSharing);
             return;
         }
@@ -569,11 +605,10 @@ impl Desktop {
             self.ui.notify(Msg::PasswordSaveFailed);
         }
     }
-    pub(super) fn clear_host_password(&mut self) {
+    pub(super) fn clear_host_password(&mut self, ctx: Option<&Context>) {
         if self.host_password_locked_live() {
             self.ui.password_modal = false;
-            self.ui.host_password_draft.clear();
-            self.ui.show_host_password = false;
+            self.ui.reset_host_password_editor(ctx);
             self.ui.notify(Msg::PasswordLockedSharing);
             return;
         }
@@ -584,8 +619,7 @@ impl Desktop {
         if identity.access_password.clear_password().is_err() {
             self.ui.notify(Msg::PasswordSaveFailed);
         } else {
-            self.ui.host_password_draft.clear();
-            self.ui.show_host_password = false;
+            self.ui.reset_host_password_editor(ctx);
             self.ui.notify(Msg::PasswordCleared);
         }
     }
@@ -689,6 +723,10 @@ impl Desktop {
         let edit = input_child.put(
             r.shrink2(vec2(10., 3.)).with_max_x(r.right() - 66.),
             TextEdit::singleline(&mut self.ui.host_password_draft)
+                .id(Id::new((
+                    "host_password_draft",
+                    self.ui.host_password_epoch,
+                )))
                 .password(!self.ui.show_host_password)
                 .char_limit(access_password::MAX_PASSWORD_CHARS)
                 .hint_text(lang.text(Msg::PasswordPlaceholder))
@@ -733,7 +771,7 @@ impl Desktop {
                     p.sub,
                 )
             {
-                self.ui.host_password_draft.clear();
+                self.ui.reset_host_password_editor(Some(ui.ctx()));
             }
         }
         let gen_r = rect(ui, pad + input_w + gap, input_y, gen_w, 38.);
@@ -819,7 +857,7 @@ impl Desktop {
                 outline(ui, clr, 9., RED.gamma_multiply(0.45));
                 centered(ui, clr, lang.text(Msg::ClearPassword), 13., RED);
                 if clr_hit.clicked() {
-                    self.clear_host_password();
+                    self.clear_host_password(Some(ui.ctx()));
                 }
             } else {
                 fill(ui, clr, 9., p.bg);
@@ -840,8 +878,7 @@ impl Desktop {
             centered(ui, close_r, lang.text(Msg::Close), 13., p.text);
             if close_hit.clicked() || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
                 self.ui.password_modal = false;
-                self.ui.host_password_draft.clear();
-                self.ui.show_host_password = false;
+                self.ui.reset_host_password_editor(Some(ui.ctx()));
             }
         }
         let (note_msg, note_color) = match blocked {
@@ -1055,7 +1092,7 @@ fn session_ui_resets_secrets_and_diagnostics() {
         copied: Some(Instant::now()),
         ..Default::default()
     };
-    state.begin(Mode::Client);
+    state.begin(Mode::Client, None);
     assert!(!state.reveal && state.panel == PanelKind::Closed && state.copied.is_none());
     let preview = mask("ra3:012345secretabcdef");
     assert!(!preview.contains("abcdef"));
@@ -1354,7 +1391,7 @@ mod standby_tests {
             .access_password
             .set_password("Changed#88", true)
             .unwrap();
-        app.bind_client_password(&raw, Some("Direct#77".into()));
+        app.bind_client_password(&raw, Some("Direct#77".into()), Some(&ctx));
         app.ui.page = Page::History;
         app.start(Mode::Client, &ctx);
         let err = wait(&app, |t| matches!(t.state, Status::Error(_))).await;
@@ -1410,7 +1447,7 @@ mod standby_tests {
 
         // 3. Even if password was bound to Host A before switching ticket to Host B,
         // start() strips the mismatched password and dials Host B passwordless.
-        app.bind_client_password(&ticket_a, Some("HostAPass!1".into()));
+        app.bind_client_password(&ticket_a, Some("HostAPass!1".into()), Some(&ctx));
         app.opts.ticket = ticket_b;
         app.start(Mode::Client, &ctx);
         assert!(app.opts.password.is_empty() && app.password_device.is_none());
@@ -1432,7 +1469,7 @@ mod standby_tests {
 
         // Active connected session blocks all password edits and clears draft/modal.
         client.opts.ticket = ticket.clone();
-        client.bind_client_password(&ticket, Some("HostInit!1".into()));
+        client.bind_client_password(&ticket, Some("HostInit!1".into()), Some(&ctx));
         client.start(Mode::Client, &ctx);
         wait(&host, |t| t.state == Status::Connected && t.control).await;
         let t = snapshot(&host);
@@ -1452,14 +1489,14 @@ mod standby_tests {
         );
         host.toggle_host_password(false);
         assert!(store.status().enabled);
-        host.clear_host_password();
+        host.clear_host_password(Some(&ctx));
         assert!(store.status().has_password && store.status().enabled);
         client.stop(&ctx);
         wait(&host, |t| t.state == Status::HostingWaiting).await;
 
         // Pending manual approval request also blocks password edits and clears draft/modal.
         client.opts.ticket = ticket;
-        client.clear_client_password();
+        client.clear_client_password(Some(&ctx));
         client.start(Mode::Client, &ctx);
         wait(&host, |t| t.pending.is_some()).await;
         let t = snapshot(&host);
@@ -1515,9 +1552,20 @@ mod standby_tests {
                 .as_ref()
                 .is_some_and(|j| j.action == Action::RollbackStore)
         );
-        app.ui.job = None;
+        // If RollbackStore itself fails, saved flag is restored so user can retry Forget.
+        let (rtx, rres) = std::sync::mpsc::channel();
+        assert!(rtx.send(Err(())).is_ok());
+        app.ui.job = Some(Job {
+            id: device_id.clone(),
+            action: Action::RollbackStore,
+            result: rres,
+        });
+        let _ = app.frame_snapshot(&ctx);
+        assert!(app.ui.history.entries[0].saved);
+        assert_eq!(app.ui.message.unwrap().0, Msg::RollbackFailed);
 
-        // Major #4: restarted entry refreshing with a new ticket preserves saved vault password.
+        // Major #4: restarted entry refreshing with a new ticket queries vault and preserves
+        // saved password even when history.json had a stale has_password=false flag.
         peer.stop(&ctx);
         peer.identity.as_ref().unwrap().refresh().unwrap();
         peer.start(Mode::Host, &ctx);
@@ -1526,7 +1574,7 @@ mod standby_tests {
 
         let e = &mut app.ui.history.entries[0];
         e.saved = true;
-        e.has_password = true;
+        e.has_password = false;
         e.ticket = None;
         e.password = None;
         let (tx, result) = std::sync::mpsc::channel();
@@ -1544,10 +1592,115 @@ mod standby_tests {
         });
         let snap = app.frame_snapshot(&ctx);
         app.handle_end(&ctx, &snap);
+        assert!(app.ui.history.entries[0].has_password);
         wait(&app, |t| t.state == Status::Connected && t.control).await;
         assert!(snapshot(&peer).pending.is_none());
         app.stop(&ctx);
         peer.stop(&ctx);
+    }
+
+    #[tokio::test]
+    async fn egui_undo_cannot_recover_cleared_password_after_device_switch() {
+        let ctx = Context::default();
+        let mut app = desktop();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(840., 560.));
+        let p = Palette::new(false);
+        let t = SessionTelemetry::default();
+        let ticket_a = neardesk_protocol::ConnectionTicket::new(
+            *iroh::SecretKey::generate().public().as_bytes(),
+            vec![],
+            vec![],
+            rand::random(),
+        )
+        .encode_string()
+        .unwrap();
+        let ticket_b = neardesk_protocol::ConnectionTicket::new(
+            *iroh::SecretKey::generate().public().as_bytes(),
+            vec![],
+            vec![],
+            rand::random(),
+        )
+        .encode_string()
+        .unwrap();
+
+        let run_home = |app: &mut Desktop, events: Vec<Event>| {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    CentralPanel::no_frame()
+                        .frame(Frame::NONE.fill(p.bg).inner_margin(28))
+                        .show(ui, |ui| app.home(ui, &t, &p));
+                },
+            );
+        };
+
+        // 1. Focus client password input for Device A and type its password.
+        app.opts.ticket = ticket_a;
+        app.ui.focus_client_password = true;
+        run_home(&mut app, vec![]);
+        run_home(&mut app, vec![Event::Text("DeviceA#Secret".into())]);
+        assert_eq!(app.opts.password, "DeviceA#Secret");
+
+        // 2. Switch ticket to Device B and clear client password (bumps epoch + clears state).
+        app.opts.ticket = ticket_b;
+        app.clear_client_password(Some(&ctx));
+        assert!(app.opts.password.is_empty());
+
+        // 3. Focus the client password box again and press Ctrl+Z (Undo).
+        app.ui.focus_client_password = true;
+        run_home(&mut app, vec![]);
+        run_home(
+            &mut app,
+            vec![Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+        );
+        assert!(
+            app.opts.password.is_empty(),
+            "Ctrl+Z must never restore Device A's password after switching to Device B"
+        );
+    }
+
+    #[tokio::test]
+    async fn connecting_state_locks_and_redacts_both_host_and_client_passwords() {
+        let ctx = Context::default();
+        let mut host = desktop();
+        host.start(Mode::Host, &ctx);
+        let _ticket = waiting(&host).await;
+
+        // While waiting on Home, user had typed a 3rd-party outbound password and revealed it.
+        host.opts.password = "ThirdParty!88".into();
+        host.ui.show_client_password = true;
+        host.ui.reveal = true;
+        host.ui.password_modal = true;
+        host.ui.host_password_draft = "DraftHost!77".into();
+        host.ui.show_host_password = true;
+
+        // As soon as an incoming peer transitions host telemetry to Status::Connecting,
+        // host_password_locked() becomes true and redaction purges every secret field.
+        let mut t = snapshot(&host);
+        t.state = Status::Connecting;
+        assert!(host.host_password_locked(&t));
+
+        // Simulate the exact redaction pass from eframe::App::ui.
+        host.ui.reveal = false;
+        host.ui.password_modal = false;
+        host.ui.reset_host_password_editor(Some(&ctx));
+        host.clear_client_password(Some(&ctx));
+        assert!(host.opts.password.is_empty());
+        assert!(!host.ui.show_client_password);
+        assert!(host.ui.host_password_draft.is_empty());
+        assert!(!host.ui.show_host_password);
+        assert!(!host.ui.reveal && !host.ui.password_modal);
+        host.stop(&ctx);
     }
 
     #[tokio::test]
