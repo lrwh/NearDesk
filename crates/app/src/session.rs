@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::access_password::{AccessPasswordStore, VerifyOutcome};
 use crate::flow::{Abr, Activity};
 use crate::identity::Identity;
 use neardesk_capture::create_capturer;
@@ -10,7 +11,8 @@ use neardesk_codec::{EncoderConfig, hw::Registry};
 use neardesk_input::{DisplayGeometry, NativeInjector, SafeInputInjector};
 use neardesk_protocol::{
     CodecKind, ConnectionTicket, ControlMessage, HandshakeRequest, HandshakeResponse, InputEvent,
-    KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader, negotiate_session,
+    KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader, is_valid_wire_access_password,
+    negotiate_session,
 };
 use neardesk_transport::{ConnectionPathKind, RelaySelection, TransportConfig, TransportEndpoint};
 use parking_lot::{Condvar, Mutex};
@@ -25,6 +27,7 @@ pub enum ConnectionState {
     HostingWaiting,
     Connecting,
     SendingRequest,
+    VerifyingPassword,
     AwaitingApproval,
     Connected,
     Error(String),
@@ -37,6 +40,7 @@ impl std::fmt::Display for ConnectionState {
             Self::HostingWaiting => write!(f, "Waiting for peer"),
             Self::Connecting => write!(f, "Connecting..."),
             Self::SendingRequest => write!(f, "Sending request"),
+            Self::VerifyingPassword => write!(f, "Verifying password"),
             Self::AwaitingApproval => write!(f, "Waiting for approval"),
             Self::Connected => write!(f, "Connected"),
             Self::Error(msg) => write!(f, "Error: {msg}"),
@@ -164,6 +168,7 @@ impl Default for SessionTelemetry {
 #[derive(Clone)]
 pub struct HostOptions {
     pub identity: Arc<Identity>,
+    pub access_password: Arc<AccessPasswordStore>,
     pub clipboard: bool,
     pub relay: RelaySelection,
     pub force_synthetic: bool,
@@ -225,6 +230,7 @@ pub struct ClientOptions {
     pub clipboard: bool,
     pub mapping: Option<bool>,
     pub ticket: String,
+    pub password: Option<String>,
     pub relay: RelaySelection,
 }
 
@@ -674,8 +680,10 @@ async fn run_host_peer_loop(
         _=shutdown_rx.changed()=>return Ok(()),
         result=tokio::time::timeout(Duration::from_secs(10), ctrl_rx.recv())=>result??,
     };
-    let ControlMessage::HandshakeReq(mut req) = first_msg else {
-        anyhow::bail!("expected HandshakeReq as first control message");
+    let (mut req, supplied_password) = match first_msg {
+        ControlMessage::HandshakeReq(req) => (req, None),
+        ControlMessage::HandshakeWithPassword { request, password } => (request, Some(password)),
+        _ => anyhow::bail!("expected handshake as first control message"),
     };
 
     #[cfg(test)]
@@ -687,27 +695,61 @@ async fn run_host_peer_loop(
         anyhow::bail!("invalid ticket or protocol version")
     }
     let conn = session.connection();
-    let changed = {
-        let mut t = telemetry.lock();
-        anyhow::ensure!(!t.stopped, "stopped");
-        t.state = ConnectionState::Connecting;
-        t.deadline = Some(Instant::now() + Duration::from_secs(30));
-        t.pending = Some((
-            rand::random(),
-            conn.remote_id().to_string().chars().take(12).collect(),
-        ));
-        t.decision = None;
-        t.changed.clone()
-    };
-    on_repaint();
-    let decision = tokio::select! {
-        _=shutdown_rx.changed()=>return Ok(()),
-        _=conn.closed()=>return Ok(()),
-        result=await_consent(&telemetry,Duration::from_secs(30))=>result,
-    };
-    let Some(control) = decision else {
-        reject_handshake(&mut ctrl_tx, "access denied").await;
-        anyhow::bail!("access denied or timed out")
+    let (changed, control) = if let Some(password) = supplied_password {
+        let changed = {
+            let mut t = telemetry.lock();
+            anyhow::ensure!(!t.stopped, "stopped");
+            t.state = ConnectionState::Connecting;
+            t.deadline = None;
+            t.pending = None;
+            t.decision = None;
+            t.changed.clone()
+        };
+        let store = opts.access_password.clone();
+        let outcome = tokio::select! {
+            _=shutdown_rx.changed()=>return Ok(()),
+            _=conn.closed()=>return Ok(()),
+            result=tokio::task::spawn_blocking(move || store.verify(&password))=>result?,
+        };
+        match outcome {
+            VerifyOutcome::Accepted => (changed, true),
+            VerifyOutcome::Disabled => {
+                reject_handshake(&mut ctrl_tx, "password disabled").await;
+                anyhow::bail!("access password disabled");
+            }
+            VerifyOutcome::RateLimited => {
+                reject_handshake(&mut ctrl_tx, "too many attempts").await;
+                anyhow::bail!("too many password attempts");
+            }
+            VerifyOutcome::WrongPassword => {
+                reject_handshake(&mut ctrl_tx, "wrong password").await;
+                anyhow::bail!("wrong access password");
+            }
+        }
+    } else {
+        let changed = {
+            let mut t = telemetry.lock();
+            anyhow::ensure!(!t.stopped, "stopped");
+            t.state = ConnectionState::Connecting;
+            t.deadline = Some(Instant::now() + Duration::from_secs(30));
+            t.pending = Some((
+                rand::random(),
+                conn.remote_id().to_string().chars().take(12).collect(),
+            ));
+            t.decision = None;
+            t.changed.clone()
+        };
+        on_repaint();
+        let decision = tokio::select! {
+            _=shutdown_rx.changed()=>return Ok(()),
+            _=conn.closed()=>return Ok(()),
+            result=await_consent(&telemetry,Duration::from_secs(30))=>result,
+        };
+        let Some(control) = decision else {
+            reject_handshake(&mut ctrl_tx, "access denied").await;
+            anyhow::bail!("access denied or timed out")
+        };
+        (changed, control)
     };
     {
         let mut t = telemetry.lock();
@@ -878,6 +920,8 @@ async fn run_host_peer_loop(
                     if let Some(inj) = injector.as_mut() {
                         let _ = inj.release_all_modifiers();
                     }
+                    #[cfg(test)]
+                    release_input(test_input.lock().as_mut());
                     let _ = portal_keys.drain_held();
                     if let Some(p) = &portal {
                         let tx = p.clone();
@@ -1396,6 +1440,15 @@ pub fn start_client_session(
 
         tel_clone.lock().state = ConnectionState::SendingRequest;
         on_repaint();
+        let password = opts.password.filter(|p| !p.is_empty());
+        if let Some(pwd) = &password
+            && !is_valid_wire_access_password(pwd)
+        {
+            tel_clone.lock().state = ConnectionState::Error("wrong password".into());
+            on_repaint();
+            endpoint.close().await;
+            return;
+        }
         // Perform handshake
         let req = HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -1403,7 +1456,14 @@ pub fn start_client_session(
             client_name: "neardesk-client".to_string(),
             capabilities: opts.quality.limit(registry.capabilities()),
         };
-        let request = ControlMessage::HandshakeReq(req.clone());
+        let used_password = password.is_some();
+        let request = match password {
+            Some(password) => ControlMessage::HandshakeWithPassword {
+                request: req.clone(),
+                password,
+            },
+            None => ControlMessage::HandshakeReq(req.clone()),
+        };
         let sent = tokio::select! {
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
             result=ctrl_send.send(&request)=>result,
@@ -1415,7 +1475,11 @@ pub fn start_client_session(
             return;
         }
 
-        tel_clone.lock().state = ConnectionState::AwaitingApproval;
+        tel_clone.lock().state = if used_password {
+            ConnectionState::VerifyingPassword
+        } else {
+            ConnectionState::AwaitingApproval
+        };
         on_repaint();
         let response = tokio::select! {
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
@@ -1445,6 +1509,9 @@ pub fn start_client_session(
                     match r.reject_reason.as_deref() {
                         Some("invalid ticket") => "expired ticket",
                         Some("access denied") => "access denied",
+                        Some("wrong password") => "wrong password",
+                        Some("password disabled") => "password disabled",
+                        Some("too many attempts") => "too many attempts",
                         _ => "handshake rejected",
                     }
                     .into(),
@@ -1457,6 +1524,8 @@ pub fn start_client_session(
                 tel_clone.lock().state =
                     ConnectionState::Error(if missing_relay && other.is_err() {
                         "missing relay".into()
+                    } else if used_password {
+                        "password unsupported".into()
                     } else {
                         "handshake failed".into()
                     });
@@ -2135,11 +2204,21 @@ mod tests {
     }
 
     fn listen_with(identity: Arc<Identity>, relay: RelaySelection) -> ActiveSession {
+        listen_with_password(identity, relay, Default::default(), false)
+    }
+
+    fn listen_with_password(
+        identity: Arc<Identity>,
+        relay: RelaySelection,
+        access_password: Arc<AccessPasswordStore>,
+        clipboard: bool,
+    ) -> ActiveSession {
         start_host_session(
             &tokio::runtime::Handle::current(),
             HostOptions {
                 identity,
-                clipboard: false,
+                access_password,
+                clipboard,
                 relay,
                 force_synthetic: true,
                 static_pattern: true,
@@ -2153,13 +2232,22 @@ mod tests {
     }
 
     fn dial(ticket: String) -> ActiveSession {
+        dial_with_password(ticket, None, false)
+    }
+
+    fn dial_with_password(
+        ticket: String,
+        password: Option<String>,
+        clipboard: bool,
+    ) -> ActiveSession {
         start_client_session(
             &tokio::runtime::Handle::current(),
             ClientOptions {
                 quality: Default::default(),
                 lifecycle: Default::default(),
                 ticket,
-                clipboard: false,
+                password,
+                clipboard,
                 mapping: None,
                 relay: RelaySelection::Disabled,
             },
@@ -2234,6 +2322,7 @@ mod tests {
             &rt,
             HostOptions {
                 identity: Identity::desktop()?,
+                access_password: Default::default(),
                 clipboard: false,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -2250,6 +2339,7 @@ mod tests {
             &rt,
             ClientOptions {
                 ticket: code(&host).await,
+                password: None,
                 clipboard: false,
                 relay: RelaySelection::Disabled,
                 mapping: None,
@@ -2607,6 +2697,7 @@ mod tests {
             &rt,
             HostOptions {
                 identity: Identity::desktop()?,
+                access_password: Default::default(),
                 clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -2634,6 +2725,7 @@ mod tests {
                     clipboard: true,
                     mapping: None,
                     ticket,
+                    password: None,
                     relay: RelaySelection::Disabled,
                 },
                 slot.clone(),
@@ -2723,6 +2815,7 @@ mod tests {
             &rt,
             HostOptions {
                 identity: Identity::desktop()?,
+                access_password: Default::default(),
                 clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -2750,6 +2843,7 @@ mod tests {
                     clipboard: true,
                     mapping: None,
                     ticket,
+                    password: None,
                     relay: RelaySelection::Disabled,
                 },
                 slot.clone(),
@@ -2844,6 +2938,247 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         })
         .await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn access_password_e2e_direct_control_downgrade_release_and_clipboard()
+    -> anyhow::Result<()> {
+        use neardesk_input::{MockInjector, RecordedAction};
+        use neardesk_protocol::PhysicalKey::ControlLeft;
+
+        let rt = tokio::runtime::Handle::current();
+        let identity = Identity::desktop()?;
+        let store = AccessPasswordStore::in_memory_with_params(10_000, Duration::from_secs(60));
+        store.set_password("DeskPass!88", true)?;
+        let host = listen_with_password(
+            identity.clone(),
+            RelaySelection::Disabled,
+            store.clone(),
+            true,
+        );
+        let ticket = code(&host).await;
+
+        let slot = LatestFrameSlot::new();
+        let client = start_client_session(
+            &rt,
+            ClientOptions {
+                quality: Default::default(),
+                lifecycle: Default::default(),
+                clipboard: true,
+                mapping: None,
+                ticket: ticket.clone(),
+                password: Some("DeskPass!88".into()),
+                relay: RelaySelection::Disabled,
+            },
+            slot.clone(),
+            Arc::new(|| {}),
+        );
+
+        // Skips 30s approval completely and grants control immediately.
+        until(|| {
+            client.snapshot().state == ConnectionState::Connected && client.snapshot().control
+        })
+        .await;
+        assert!(host.snapshot().pending.is_none());
+        assert!(host.snapshot().control);
+        until(|| slot.generation() >= 1).await;
+
+        // Changing password or disabling while connected keeps the current session alive.
+        store.set_password("Rotated#99", true)?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(client.snapshot().state, ConnectionState::Connected);
+        assert!(client.snapshot().control);
+        store.set_enabled(false)?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(client.snapshot().state, ConnectionState::Connected);
+        assert!(client.snapshot().control);
+
+        // Clipboard sync obeys both toggles and view-only downgrade.
+        let left = host.snapshot().fake;
+        let right = client.snapshot().fake;
+        until(|| client.snapshot().sync_epoch().is_some()).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        *left.lock() = "pw-sync".into();
+        until(|| *right.lock() == "pw-sync").await;
+        client.set_clipboard(false);
+        until(|| host.snapshot().sync_epoch().is_none()).await;
+        *left.lock() = "blocked-clip".into();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(*right.lock(), "pw-sync");
+
+        // Downgrading to view-only blocks input and releases held modifiers.
+        let mock = host.snapshot().test_input;
+        *mock.lock() = Some(SafeInputInjector::new(
+            MockInjector::default(),
+            DisplayGeometry::new(0, 0, 320, 180),
+            false,
+        ));
+        client.send_input(InputEvent::Key {
+            code: ControlLeft,
+            pressed: true,
+        });
+        until(|| !mock.lock().as_ref().unwrap().backend().actions().is_empty()).await;
+        host.set_control(false);
+        until(|| !client.snapshot().control).await;
+        until(|| mock.lock().as_ref().unwrap().backend().actions().len() >= 2).await;
+        assert_eq!(
+            mock.lock().as_ref().unwrap().backend().actions(),
+            &[
+                RecordedAction::Key(ControlLeft, true),
+                RecordedAction::Key(ControlLeft, false),
+            ]
+        );
+        // Bypass client UI check: view-only host rejects injected input.
+        client
+            .control_tx
+            .as_ref()
+            .unwrap()
+            .send(ControlMessage::Input(
+                host.snapshot().host_epoch,
+                InputEvent::MouseMove {
+                    x: 0.5,
+                    y: 0.5,
+                    display_id: 0,
+                },
+            ))?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(mock.lock().as_ref().unwrap().backend().actions().len(), 2);
+
+        // Re-enable control, hold modifier, then disconnect and verify modifier release.
+        host.set_control(true);
+        until(|| client.snapshot().control).await;
+        client.send_input(InputEvent::Key {
+            code: ControlLeft,
+            pressed: true,
+        });
+        until(|| mock.lock().as_ref().unwrap().backend().actions().len() >= 3).await;
+        client.disconnect();
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+        assert_eq!(
+            mock.lock().as_ref().unwrap().backend().actions(),
+            &[
+                RecordedAction::Key(ControlLeft, true),
+                RecordedAction::Key(ControlLeft, false),
+                RecordedAction::Key(ControlLeft, true),
+                RecordedAction::Key(ControlLeft, false),
+            ]
+        );
+
+        // Next connection observes the disabled state and then the rotated password.
+        let disabled = dial_with_password(ticket.clone(), Some("Rotated#99".into()), false);
+        until(|| disabled.snapshot().state == ConnectionState::Error("password disabled".into()))
+            .await;
+        assert!(host.snapshot().pending.is_none());
+        drop(disabled);
+
+        store.set_enabled(true)?;
+        let stale = dial_with_password(ticket.clone(), Some("DeskPass!88".into()), false);
+        until(|| stale.snapshot().state == ConnectionState::Error("wrong password".into())).await;
+        assert!(host.snapshot().pending.is_none());
+        drop(stale);
+
+        let fresh = dial_with_password(ticket, Some("Rotated#99".into()), false);
+        until(|| fresh.snapshot().state == ConnectionState::Connected && fresh.snapshot().control)
+            .await;
+        assert!(host.snapshot().pending.is_none());
+        fresh.disconnect();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn access_password_e2e_rejection_rate_limit_revocation_and_legacy() -> anyhow::Result<()>
+    {
+        let identity = Identity::desktop()?;
+        let store = AccessPasswordStore::in_memory_with_params(10_000, Duration::from_secs(60));
+        let host = listen_with_password(
+            identity.clone(),
+            RelaySelection::Disabled,
+            store.clone(),
+            false,
+        );
+        let ticket = code(&host).await;
+
+        // 1. Disabled password rejects without popping up consent.
+        let disabled = dial_with_password(ticket.clone(), Some("AnyPass12".into()), false);
+        until(|| disabled.snapshot().state == ConnectionState::Error("password disabled".into()))
+            .await;
+        assert!(host.snapshot().pending.is_none());
+        drop(disabled);
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 2. Passwordless client still enters 30s approval path.
+        let manual = dial(ticket.clone());
+        until(|| host.snapshot().pending.is_some()).await;
+        host.answer(host.snapshot().pending.unwrap().0, None);
+        until(|| manual.snapshot().state == ConnectionState::Error("access denied".into())).await;
+        drop(manual);
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 3. 5 consecutive wrong passwords trigger lockout on the 6th (even with right password).
+        store.set_password("RightPass!7", true)?;
+        for _ in 0..5 {
+            let bad = dial_with_password(ticket.clone(), Some("WrongPass!1".into()), false);
+            until(|| bad.snapshot().state == ConnectionState::Error("wrong password".into())).await;
+            assert!(host.snapshot().pending.is_none());
+            drop(bad);
+            until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+        }
+        let locked = dial_with_password(ticket.clone(), Some("RightPass!7".into()), false);
+        until(|| locked.snapshot().state == ConnectionState::Error("too many attempts".into()))
+            .await;
+        assert!(host.snapshot().pending.is_none());
+        drop(locked);
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 4. Refresh & revoke invalidates old ticket even with valid password.
+        store.set_password("RightPass!7", true)?;
+        host.disconnect();
+        identity.refresh()?;
+        drop(tokio::time::timeout(Duration::from_millis(500), identity.listener.lock()).await?);
+        let host = listen_with_password(
+            identity.clone(),
+            RelaySelection::Disabled,
+            store.clone(),
+            false,
+        );
+        let _new_ticket = code(&host).await;
+        let revoked = dial_with_password(ticket, Some("RightPass!7".into()), false);
+        until(|| host.snapshot().rejected_token).await;
+        until(|| revoked.snapshot().state == ConnectionState::Error("expired ticket".into())).await;
+        assert!(host.snapshot().pending.is_none());
+        drop(revoked);
+        drop(host);
+
+        // 5. Legacy host that rejects unknown variant by closing control stream yields
+        // "password unsupported" on the client.
+        let legacy_key = iroh::SecretKey::generate();
+        let legacy_token: [u8; 16] = rand::random();
+        let legacy_ep = TransportEndpoint::bind_host(
+            TransportConfig {
+                relay: RelaySelection::Disabled,
+                max_inflight_video_streams: 4,
+                video_frame_timeout: Duration::from_millis(500),
+            },
+            legacy_key,
+            None,
+        )
+        .await?;
+        let legacy_ticket = legacy_ep.create_ticket(legacy_token).encode_string()?;
+        let server = tokio::spawn(async move {
+            if let Ok(mut sess) = legacy_ep.accept_session().await {
+                if let Some((_tx, mut rx)) = sess.take_control() {
+                    let _ = rx.recv().await;
+                }
+                sess.close(b"unsupported variant");
+            }
+            legacy_ep.close().await;
+        });
+        let client = dial_with_password(legacy_ticket, Some("RightPass!7".into()), false);
+        until(|| client.snapshot().state == ConnectionState::Error("password unsupported".into()))
+            .await;
+        drop(client);
+        let _ = server.await;
         Ok(())
     }
 }

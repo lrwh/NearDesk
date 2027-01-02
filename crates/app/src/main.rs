@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod access_password;
 mod bench;
 mod clipboard;
 mod desktop;
@@ -46,6 +47,8 @@ struct Options {
     ticket_stdin: bool,
     #[arg(skip)]
     ticket: String,
+    #[arg(skip)]
+    password: String,
     /// Custom relay, e.g. http://127.0.0.1:3340. Otherwise use public relays.
     #[arg(long, conflicts_with = "no_relay")]
     relay_url: Option<String>,
@@ -188,6 +191,7 @@ fn main() -> anyhow::Result<()> {
 struct Desktop {
     permissions: Option<permissions::Permissions>,
     identity: Option<Arc<identity::Identity>>,
+    access_password: Arc<access_password::AccessPasswordStore>,
     refreshing: bool,
     resume_host_after_client: bool,
     ui: desktop::State,
@@ -226,6 +230,7 @@ impl Desktop {
             permissions: permissions::Permissions::detect(),
             resume_host_after_client: false,
             identity: identity::Identity::desktop().ok(),
+            access_password: access_password::AccessPasswordStore::desktop(),
             refreshing: false,
             ui: Default::default(),
             handle,
@@ -292,6 +297,7 @@ impl Desktop {
                         };
                         identity
                     },
+                    access_password: self.access_password.clone(),
                     clipboard: self.ui.clipboard,
                     relay,
                     force_synthetic: o.synthetic,
@@ -316,6 +322,7 @@ impl Desktop {
                     mapping: o.swap_cmd_ctrl,
                     relay,
                     ticket: o.ticket.clone(),
+                    password: (!o.password.is_empty()).then(|| o.password.clone()),
                 },
                 self.latest.clone(),
                 repaint,

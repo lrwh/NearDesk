@@ -11,9 +11,66 @@ pub struct Entry {
     pub device: Option<String>,
     #[serde(default)]
     pub saved: bool,
+    #[serde(default)]
+    pub has_password: bool,
     #[serde(skip)]
     pub ticket: Option<String>,
+    #[serde(skip)]
+    pub password: Option<String>,
 }
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredCredential {
+    pub ticket: String,
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for StoredCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredCredential")
+            .field("ticket", &"<redacted>")
+            .field("has_password", &self.password.is_some())
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultPayload {
+    ticket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password: Option<String>,
+}
+
+fn normalize_password(password: Option<String>) -> Option<String> {
+    password.filter(|p| !p.is_empty())
+}
+
+fn encode_vault_payload(cred: &StoredCredential) -> Result<String, serde_json::Error> {
+    match normalize_password(cred.password.clone()) {
+        None => Ok(cred.ticket.clone()),
+        Some(password) => serde_json::to_string(&VaultPayload {
+            ticket: cred.ticket.clone(),
+            password: Some(password),
+        }),
+    }
+}
+
+fn decode_vault_payload(raw: String) -> Option<StoredCredential> {
+    if raw.starts_with(neardesk_protocol::TICKET_PREFIX) {
+        Some(StoredCredential {
+            ticket: raw,
+            password: None,
+        })
+    } else {
+        let payload: VaultPayload = serde_json::from_str(&raw).ok()?;
+        Some(StoredCredential {
+            ticket: payload.ticket,
+            password: normalize_password(payload.password),
+        })
+    }
+}
+
 pub fn device(raw: &str) -> Option<String> {
     let ticket = ConnectionTicket::decode_string(raw).ok()?;
     Some(
@@ -40,6 +97,7 @@ impl Entry {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Action {
     Connect,
+    LoadForPassword,
     Store,
     Forget,
     Remove,
@@ -47,48 +105,54 @@ pub enum Action {
 pub struct Job {
     pub id: String,
     pub action: Action,
-    pub result: std::sync::mpsc::Receiver<Result<Option<String>, ()>>,
+    pub result: std::sync::mpsc::Receiver<Result<Option<StoredCredential>, ()>>,
 }
 impl Job {
-    pub fn start(id: String, action: Action, raw: Option<String>) -> Self {
+    pub fn start(id: String, action: Action, cred: Option<StoredCredential>) -> Self {
         let (tx, result) = std::sync::mpsc::channel();
         let account = id.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(access(&account, action, raw).map_err(|_| ()));
+            let _ = tx.send(access(&account, action, cred).map_err(|_| ()));
         });
         Self { id, action, result }
     }
 }
 
-fn access(id: &str, action: Action, raw: Option<String>) -> keyring::Result<Option<String>> {
+fn access(
+    id: &str,
+    action: Action,
+    cred: Option<StoredCredential>,
+) -> keyring::Result<Option<StoredCredential>> {
     #[cfg(test)]
     let entry =
         keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
     #[cfg(not(test))]
     let entry = keyring::Entry::new("NearDesk.remote.v1", id)?;
-    operate(&entry, id, action, raw)
+    operate(&entry, id, action, cred)
 }
 
 fn operate(
     entry: &keyring::Entry,
     id: &str,
     action: Action,
-    raw: Option<String>,
-) -> keyring::Result<Option<String>> {
+    cred: Option<StoredCredential>,
+) -> keyring::Result<Option<StoredCredential>> {
     use keyring::Error::NoEntry;
     match action {
-        Action::Connect => {
-            let code = entry.get_password()?;
-            if device(&code).as_deref() != Some(id) {
+        Action::Connect | Action::LoadForPassword => {
+            let secret = entry.get_password()?;
+            let decoded = decode_vault_payload(secret).ok_or(NoEntry)?;
+            if device(&decoded.ticket).as_deref() != Some(id) {
                 return Err(NoEntry);
             }
-            return Ok(Some(code));
+            return Ok(Some(decoded));
         }
         Action::Store => {
-            let code = raw
-                .filter(|r| device(r).as_deref() == Some(id))
+            let cred = cred
+                .filter(|c| device(&c.ticket).as_deref() == Some(id))
                 .ok_or(NoEntry)?;
-            entry.set_password(&code)?;
+            let encoded = encode_vault_payload(&cred).map_err(|_| NoEntry)?;
+            entry.set_password(&encoded)?;
         }
         Action::Forget | Action::Remove => match entry.delete_credential() {
             Ok(()) | Err(NoEntry) => (),
@@ -132,7 +196,7 @@ impl History {
             .unwrap_or_default();
         Self { entries, path }
     }
-    pub fn remember(&mut self, raw: &str) -> io::Result<()> {
+    pub fn remember(&mut self, raw: &str, password: Option<&str>) -> io::Result<()> {
         let Some(id) = device(raw) else { return Ok(()) };
         let fingerprint: String = id.chars().take(12).collect();
         let existing = self
@@ -150,16 +214,19 @@ impl History {
                 (old.alias, old.saved)
             })
             .unwrap_or_default();
+        let password = password.filter(|p| !p.is_empty()).map(str::to_owned);
         let now = time::OffsetDateTime::now_utc();
         self.entries.insert(
             0,
             Entry {
                 alias,
                 saved,
+                has_password: password.is_some(),
                 device: Some(id),
                 fingerprint,
                 timestamp: format!("{} {:02}:{:02} UTC", now.date(), now.hour(), now.minute()),
                 ticket: Some(raw.into()),
+                password,
             },
         );
         // Never orphan a vault item during history eviction.
@@ -197,17 +264,21 @@ fn history_keeps_credentials_in_memory_only() {
     let raw = ConnectionTicket::new(*id.as_bytes(), vec![], vec![], rand::random())
         .encode_string()
         .unwrap();
-    h.remember("invalid").unwrap();
+    h.remember("invalid", None).unwrap();
     assert!(h.entries.is_empty());
-    h.remember(&raw).unwrap();
+    h.remember(&raw, Some("VaultPass!42")).unwrap();
     h.entries[0].alias = "办公".into();
-    h.remember(&raw).unwrap();
+    h.remember(&raw, Some("VaultPass!42")).unwrap();
     assert_eq!(h.entries.len(), 1);
-    assert!(h.entries[0].ticket.as_ref() == Some(&raw));
+    assert_eq!(h.entries[0].ticket.as_ref(), Some(&raw));
+    assert_eq!(h.entries[0].password.as_deref(), Some("VaultPass!42"));
+    assert!(h.entries[0].has_password);
     let json = fs::read_to_string(&path).unwrap();
-    assert!(!json.contains("ra3:") && !json.contains("ticket"));
+    assert!(!json.contains("ra3:") && !json.contains("ticket") && !json.contains("VaultPass!42"));
     let loaded = History::load(Some(path.clone()));
     assert!(loaded.entries[0].ticket.is_none());
+    assert!(loaded.entries[0].password.is_none());
+    assert!(loaded.entries[0].has_password);
     assert!(!loaded.entries[0].can_reconnect());
     assert!(h.entries[0].can_reconnect());
     h.entries[0].saved = true;
@@ -215,6 +286,7 @@ fn history_keeps_credentials_in_memory_only() {
     let restarted = History::load(Some(path.clone()));
     assert!(restarted.entries[0].can_reconnect());
     assert!(restarted.entries[0].ticket.is_none());
+    assert!(restarted.entries[0].password.is_none());
     assert_eq!(loaded.entries[0].alias, "办公");
     h.entries[0].alias = "ra3:secret".into();
     assert!(h.save().is_err());
@@ -235,10 +307,67 @@ fn vault_is_bound_to_the_entire_identity_and_forget_is_idempotent() {
     .unwrap();
     let id = device(&raw).unwrap();
     let wrong = format!("{}other", &id[..12]);
-    assert!(operate(&entry, &wrong, Action::Store, Some(raw.clone())).is_err());
-    operate(&entry, &id, Action::Store, Some(raw.clone())).unwrap();
+
+    // Legacy plain ra3:... vault entry remains readable without password.
+    entry.set_password(&raw).unwrap();
+    assert_eq!(
+        operate(&entry, &id, Action::Connect, None).unwrap(),
+        Some(StoredCredential {
+            ticket: raw.clone(),
+            password: None,
+        })
+    );
+
+    let without_password = StoredCredential {
+        ticket: raw.clone(),
+        password: None,
+    };
+    assert!(
+        operate(
+            &entry,
+            &wrong,
+            Action::Store,
+            Some(without_password.clone())
+        )
+        .is_err()
+    );
+    operate(&entry, &id, Action::Store, Some(without_password.clone())).unwrap();
+    assert_eq!(entry.get_password().unwrap(), raw);
     assert!(operate(&entry, &wrong, Action::Connect, None).is_err());
-    assert!(operate(&entry, &id, Action::Connect, None).unwrap() == Some(raw));
+    assert_eq!(
+        operate(&entry, &id, Action::Connect, None).unwrap(),
+        Some(without_password)
+    );
+
+    // JSON vault entry with password round-trips and is redacted in Debug.
+    let with_password = StoredCredential {
+        ticket: raw.clone(),
+        password: Some("DeskKey#99".into()),
+    };
+    let debug = format!("{with_password:?}");
+    assert!(!debug.contains("DeskKey#99") && !debug.contains("ra3:"));
+    operate(&entry, &id, Action::Store, Some(with_password.clone())).unwrap();
+    assert_eq!(
+        operate(&entry, &id, Action::Connect, None).unwrap(),
+        Some(with_password.clone())
+    );
+    assert_eq!(
+        operate(&entry, &id, Action::LoadForPassword, None).unwrap(),
+        Some(with_password)
+    );
+
+    // Updating back to passwordless clears stored password.
+    let cleared = StoredCredential {
+        ticket: raw.clone(),
+        password: None,
+    };
+    operate(&entry, &id, Action::Store, Some(cleared.clone())).unwrap();
+    assert_eq!(
+        operate(&entry, &id, Action::Connect, None).unwrap(),
+        Some(cleared)
+    );
+
+    // Forget and Remove completely clear the credential entry.
     operate(&entry, &id, Action::Forget, None).unwrap();
     assert!(operate(&entry, &id, Action::Connect, None).is_err());
     operate(&entry, &id, Action::Remove, None).unwrap();

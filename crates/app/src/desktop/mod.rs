@@ -7,7 +7,8 @@ mod widgets;
 use self::widgets::*;
 use super::{
     Desktop, Mode,
-    history::{Action, History, Job},
+    access_password::{self, PasswordValidationError},
+    history::{Action, History, Job, StoredCredential},
     session::{ConnectionState as Status, SessionTelemetry},
 };
 use eframe::egui::*;
@@ -56,6 +57,11 @@ pub struct State {
     language: Language,
     message: Option<(Msg, Instant)>,
     panel: PanelKind,
+    host_password_draft: String,
+    show_host_password: bool,
+    show_client_password: bool,
+    password_modal: bool,
+    focus_client_password: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -91,6 +97,11 @@ impl Default for State {
             language: Language::load(),
             message: None,
             panel: PanelKind::Closed,
+            host_password_draft: String::new(),
+            show_host_password: false,
+            show_client_password: false,
+            password_modal: false,
+            focus_client_password: false,
         }
     }
 }
@@ -103,6 +114,10 @@ impl State {
         self.copied = None;
         self.message = None;
         self.panel = PanelKind::Closed;
+        self.password_modal = false;
+        self.host_password_draft.clear();
+        self.show_host_password = false;
+        self.show_client_password = false;
     }
     pub(super) fn notify(&mut self, text: Msg) {
         self.message = Some((text, Instant::now()))
@@ -214,6 +229,11 @@ impl State {
             icon(ui, symbol, r.left_center() + vec2(22., 0.), 20., color);
             label(ui, 57., 238. + i as f32 * 52., text, 15., color);
             if a.clicked() {
+                if self.page != page {
+                    self.host_password_draft.clear();
+                    self.show_host_password = false;
+                    self.password_modal = false;
+                }
                 self.page = page
             }
         }
@@ -257,7 +277,8 @@ impl eframe::App for Desktop {
         if !self.ui.host && self.session.is_some() {
             if connected && !self.ui.recorded {
                 self.ui.recorded = true;
-                if self.ui.history.remember(&self.opts.ticket).is_err() {
+                let pwd = (!self.opts.password.is_empty()).then_some(self.opts.password.as_str());
+                if self.ui.history.remember(&self.opts.ticket, pwd).is_err() {
                     self.ui.notify(Msg::HistoryFailed)
                 } else if self.ui.history.entries.first().is_some_and(|e| {
                     e.ticket.is_some() && (e.saved || self.ui.updates.preferences.remember)
@@ -293,7 +314,7 @@ impl eframe::App for Desktop {
                             ScrollArea::vertical()
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    ui.set_min_height(if self.ui.advanced { 710. } else { 629. });
+                                    ui.set_min_height(if self.ui.advanced { 890. } else { 809. });
                                     self.settings(ui, &p);
                                 });
                         }
@@ -379,9 +400,25 @@ impl Desktop {
                 Msg::IdentityFailed
             } else if e == "expired ticket" {
                 self.opts.ticket.clear();
+                self.opts.password.clear();
                 Msg::Expired
             } else if e == "access denied" {
                 Msg::Denied
+            } else if e == "wrong password" {
+                self.opts.password.clear();
+                self.ui.page = Page::Home;
+                self.ui.focus_client_password = true;
+                Msg::WrongPassword
+            } else if e == "password disabled" {
+                self.opts.password.clear();
+                self.ui.page = Page::Home;
+                Msg::PasswordDisabled
+            } else if e == "too many attempts" {
+                Msg::TooManyAttempts
+            } else if e == "password unsupported" {
+                self.opts.password.clear();
+                self.ui.page = Page::Home;
+                Msg::PasswordUnsupported
             } else if e == "missing relay" {
                 Msg::MissingRelay
             } else if e.starts_with("invalid ticket") {
@@ -420,6 +457,239 @@ impl Desktop {
         if let Some(active) = &self.session {
             active.set_clipboard(self.ui.clipboard)
         }
+    }
+    pub(super) fn save_host_password(&mut self) {
+        match access_password::validate_new_password(&self.ui.host_password_draft) {
+            Ok(()) => match self
+                .access_password
+                .set_password(&self.ui.host_password_draft, true)
+            {
+                Ok(()) => {
+                    self.ui.notify(Msg::PasswordSaved);
+                }
+                Err(_) => self.ui.notify(Msg::PasswordSaveFailed),
+            },
+            Err(PasswordValidationError::TooShort) => self.ui.notify(Msg::PasswordTooShort),
+            Err(PasswordValidationError::TooLong) => self.ui.notify(Msg::PasswordTooLong),
+            Err(PasswordValidationError::InvalidChars) => self.ui.notify(Msg::PasswordInvalidChars),
+        }
+    }
+    pub(super) fn toggle_host_password(&mut self, open_modal_if_unset: bool) {
+        let status = self.access_password.status();
+        if !status.has_password {
+            if open_modal_if_unset {
+                self.ui.password_modal = true;
+            }
+            self.ui.notify(Msg::PasswordSetFirst);
+            return;
+        }
+        if self.access_password.set_enabled(!status.enabled).is_err() {
+            self.ui.notify(Msg::PasswordSaveFailed);
+        }
+    }
+    pub(super) fn clear_host_password(&mut self) {
+        if self.access_password.clear_password().is_err() {
+            self.ui.notify(Msg::PasswordSaveFailed);
+        } else {
+            self.ui.host_password_draft.clear();
+            self.ui.show_host_password = false;
+            self.ui.notify(Msg::PasswordCleared);
+        }
+    }
+    pub(super) fn host_password_controls(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        y: f32,
+        w: f32,
+        card_bg: bool,
+        show_close: bool,
+    ) {
+        let lang = self.ui.language;
+        let status = self.access_password.status();
+        if card_bg {
+            fill(ui, rect(ui, 0., y, w, 166.), 12., p.card);
+        }
+        let pad = if card_bg { 16. } else { 0. };
+        let inner_w = w - pad * 2.;
+        label(
+            ui,
+            pad,
+            y + 20.,
+            lang.text(Msg::AccessPasswordTitle),
+            15.,
+            p.text,
+        );
+        let neutral_pill_bg = if card_bg { p.bg } else { p.card };
+        let (pill_text, pill_fg, pill_bg) = if status.enabled {
+            (lang.text(Msg::Enabled), p.ok, GREEN.gamma_multiply(0.12))
+        } else if status.has_password {
+            (lang.text(Msg::AccessPasswordOff), p.sub, neutral_pill_bg)
+        } else {
+            (lang.text(Msg::AccessPasswordUnset), p.sub, neutral_pill_bg)
+        };
+        pill(
+            ui,
+            rect(ui, w - pad - 126., y + 9., 74., 22.),
+            pill_text,
+            pill_fg,
+            pill_bg,
+        );
+        if switch(
+            ui,
+            rect(ui, w - pad - 44., y + 8., 44., 24.),
+            if card_bg {
+                "pwd_enable_settings"
+            } else {
+                "pwd_enable_modal"
+            },
+            status.enabled,
+        ) {
+            self.toggle_host_password(false);
+        }
+
+        let input_y = y + 44.;
+        let gen_w = 82.;
+        let copy_w = 62.;
+        let gap = 8.;
+        let input_w = (inner_w - gen_w - copy_w - gap * 2.).max(180.);
+        let r = rect(ui, pad, input_y, input_w, 38.);
+        fill(ui, r, 9., p.bg);
+        let edit = ui.put(
+            r.shrink2(vec2(10., 3.)).with_max_x(r.right() - 66.),
+            TextEdit::singleline(&mut self.ui.host_password_draft)
+                .password(!self.ui.show_host_password)
+                .char_limit(access_password::MAX_PASSWORD_CHARS)
+                .hint_text(lang.text(Msg::PasswordPlaceholder))
+                .font(FontId::proportional(13.))
+                .vertical_align(Align::Center)
+                .frame(Frame::NONE),
+        );
+        outline(ui, r, 9., if edit.has_focus() { BLUE } else { p.edge });
+        if tool(
+            ui,
+            rect(ui, pad + input_w - 34., input_y + 3., 30., 32.),
+            lang.text(if self.ui.show_host_password {
+                Msg::HidePassword
+            } else {
+                Msg::ShowPassword
+            }),
+            if self.ui.show_host_password {
+                Icon::Hide
+            } else {
+                Icon::Eye
+            },
+            p.sub,
+        ) {
+            self.ui.show_host_password = !self.ui.show_host_password;
+        }
+        if !self.ui.host_password_draft.is_empty()
+            && tool(
+                ui,
+                rect(ui, pad + input_w - 64., input_y + 3., 30., 32.),
+                lang.text(Msg::Clear),
+                Icon::Clear,
+                p.sub,
+            )
+        {
+            self.ui.host_password_draft.clear();
+        }
+        let gen_r = rect(ui, pad + input_w + gap, input_y, gen_w, 38.);
+        let gen_hit = hit(ui, gen_r, "gen_pwd");
+        fill(ui, gen_r, 9., if gen_hit.hovered() { p.tint } else { p.bg });
+        outline(ui, gen_r, 9., p.edge);
+        centered(ui, gen_r, lang.text(Msg::GeneratePassword), 13., p.accent);
+        if gen_hit.clicked() {
+            self.ui.host_password_draft = access_password::generate_password();
+            self.ui.show_host_password = true;
+        }
+
+        let copy_r = rect(ui, pad + input_w + gap + gen_w + gap, input_y, copy_w, 38.);
+        let has_draft = !self.ui.host_password_draft.is_empty();
+        let copy_hit = hit(ui, copy_r, "copy_pwd");
+        fill(
+            ui,
+            copy_r,
+            9.,
+            if has_draft && copy_hit.hovered() {
+                p.tint
+            } else {
+                p.bg
+            },
+        );
+        outline(ui, copy_r, 9., p.edge);
+        centered(
+            ui,
+            copy_r,
+            lang.text(Msg::CopyPassword),
+            13.,
+            if has_draft { p.accent } else { p.sub },
+        );
+        if has_draft && copy_hit.clicked() {
+            if let Ok(mut cb) = arboard::Clipboard::new()
+                && cb.set_text(self.ui.host_password_draft.clone()).is_ok()
+            {
+                self.ui.system_clipboard = Some(cb);
+                self.ui.notify(Msg::PasswordCopied);
+            } else {
+                self.ui.notify(Msg::WriteFailed);
+            }
+        }
+
+        let btn_y = y + 92.;
+        if button(
+            ui,
+            rect(ui, pad, btn_y, 96., 32.),
+            lang.text(Msg::SavePassword),
+            BLUE,
+        ) || (edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)))
+        {
+            self.save_host_password();
+        }
+        if status.has_password {
+            let clr = rect(ui, pad + 106., btn_y, 90., 32.);
+            let clr_hit = hit(ui, clr, "clear_host_pwd");
+            fill(
+                ui,
+                clr,
+                9.,
+                if clr_hit.hovered() {
+                    RED.gamma_multiply(0.12)
+                } else {
+                    p.bg
+                },
+            );
+            outline(ui, clr, 9., RED.gamma_multiply(0.45));
+            centered(ui, clr, lang.text(Msg::ClearPassword), 13., RED);
+            if clr_hit.clicked() {
+                self.clear_host_password();
+            }
+        }
+        if show_close {
+            let close_r = rect(ui, w - pad - 82., btn_y, 82., 32.);
+            let close_hit = hit(ui, close_r, "close_pwd_modal");
+            fill(
+                ui,
+                close_r,
+                9.,
+                if close_hit.hovered() { p.tint } else { p.card },
+            );
+            outline(ui, close_r, 9., p.edge);
+            centered(ui, close_r, lang.text(Msg::Close), 13., p.text);
+            if close_hit.clicked() || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+                self.ui.password_modal = false;
+                self.ui.host_password_draft.clear();
+                self.ui.show_host_password = false;
+            }
+        }
+        label(
+            ui,
+            pad,
+            y + 144.,
+            lang.text(Msg::PasswordHashNote),
+            12.,
+            p.sub,
+        );
     }
     fn host_bar(&mut self, ui: &Ui, t: &SessionTelemetry, p: &Palette) {
         let lang = self.ui.language;
@@ -682,13 +952,19 @@ mod standby_tests {
         let mut peer = desktop();
         peer.start(Mode::Host, &ctx);
         let raw = waiting(&peer).await;
-        let _ = app.ui.history.remember(&raw);
+        let _ = app.ui.history.remember(&raw, None);
         app.ui.page = Page::History;
         let e = &mut app.ui.history.entries[0];
         e.ticket = None;
         e.saved = true;
         let (tx, result) = std::sync::mpsc::channel();
-        assert!(tx.send(Ok(Some(raw))).is_ok());
+        assert!(
+            tx.send(Ok(Some(StoredCredential {
+                ticket: raw,
+                password: None,
+            })))
+            .is_ok()
+        );
         app.ui.job = Some(Job {
             id: e.device.clone().unwrap(),
             action: Action::Connect,
@@ -710,6 +986,22 @@ mod standby_tests {
             ("missing relay", "No relay", "缺少中继"),
             ("expired ticket", "expired", "失效"),
             ("access denied", "declined", "拒绝"),
+            (
+                "wrong password",
+                "Incorrect access password",
+                "访问密码错误",
+            ),
+            (
+                "password disabled",
+                "not enabled password",
+                "未开启密码免确认",
+            ),
+            ("too many attempts", "Too many failed", "密码错误次数过多"),
+            (
+                "password unsupported",
+                "not support password",
+                "不支持密码免确认",
+            ),
         ] {
             let mut t = SessionTelemetry::default();
             t.state = Status::Error(error.into());
@@ -748,7 +1040,7 @@ mod standby_tests {
             let mut peer = desktop();
             peer.start(Mode::Host, &ctx);
             let ticket = waiting(&peer).await;
-            let _ = app.ui.history.remember(&ticket);
+            let _ = app.ui.history.remember(&ticket, None);
             app.history_action(0, Action::Connect, &ctx);
             assert!(!app.can_dial() && app.resume_host_after_client);
             let id = wait(&peer, |t| t.pending.is_some())
@@ -822,6 +1114,244 @@ mod standby_tests {
             }
             assert!(!app.resume_host_after_client && app.ui.host);
             assert!(waiting(&app).await == code);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn vault_password_reconnect_and_edit_password_prefill() {
+        let ctx = Context::default();
+        let mut app = desktop();
+        let mut peer = desktop();
+        peer.access_password = access_password::AccessPasswordStore::in_memory_with_params(
+            10_000,
+            Duration::from_secs(60),
+        );
+        peer.access_password
+            .set_password("Direct#77", true)
+            .unwrap();
+        peer.start(Mode::Host, &ctx);
+        let raw = waiting(&peer).await;
+
+        let _ = app.ui.history.remember(&raw, Some("Direct#77"));
+        app.ui.page = Page::History;
+        let e = &mut app.ui.history.entries[0];
+        e.ticket = None;
+        e.password = None;
+        e.saved = true;
+        e.has_password = true;
+        let device_id = e.device.clone().unwrap();
+
+        // Reconnect from vault with saved password connects directly without consent popup.
+        let (tx, result) = std::sync::mpsc::channel();
+        assert!(
+            tx.send(Ok(Some(StoredCredential {
+                ticket: raw.clone(),
+                password: Some("Direct#77".into()),
+            })))
+            .is_ok()
+        );
+        app.ui.job = Some(Job {
+            id: device_id.clone(),
+            action: Action::Connect,
+            result,
+        });
+        let snap = app.frame_snapshot(&ctx);
+        app.handle_end(&ctx, &snap);
+        assert!(app.session.is_some());
+        wait(&app, |t| t.state == Status::Connected && t.control).await;
+        assert!(snapshot(&peer).pending.is_none());
+        app.stop(&ctx);
+        wait(&peer, |t| t.state == Status::HostingWaiting).await;
+
+        // Edit password action prefills ticket on Home and focuses password input.
+        app.ui.page = Page::History;
+        app.ui.history.entries[0].ticket = None;
+        app.ui.history.entries[0].password = None;
+        let (tx, result) = std::sync::mpsc::channel();
+        assert!(
+            tx.send(Ok(Some(StoredCredential {
+                ticket: raw.clone(),
+                password: Some("Direct#77".into()),
+            })))
+            .is_ok()
+        );
+        app.ui.job = Some(Job {
+            id: device_id,
+            action: Action::LoadForPassword,
+            result,
+        });
+        let _ = app.frame_snapshot(&ctx);
+        assert!(app.ui.page == Page::Home);
+        assert_eq!(app.opts.ticket, raw);
+        assert!(app.opts.password.is_empty());
+        assert!(app.ui.focus_client_password);
+        assert_eq!(app.ui.message.unwrap().0, Msg::PasswordPrefilled);
+
+        // Wrong password returns to Home with ticket preserved and password cleared.
+        peer.access_password
+            .set_password("Changed#88", true)
+            .unwrap();
+        app.opts.password = "Direct#77".into();
+        app.ui.page = Page::History;
+        app.start(Mode::Client, &ctx);
+        let err = wait(&app, |t| matches!(t.state, Status::Error(_))).await;
+        app.handle_end(&ctx, &err);
+        assert!(app.session.is_none());
+        assert!(app.ui.page == Page::Home);
+        assert_eq!(app.opts.ticket, raw);
+        assert!(app.opts.password.is_empty());
+        assert_eq!(app.ui.message.unwrap().0, Msg::WrongPassword);
+        peer.stop(&ctx);
+    }
+
+    #[tokio::test]
+    async fn layout_fits_without_clipping_or_overlap() {
+        let mut app = desktop();
+        app.access_password = access_password::AccessPasswordStore::in_memory_with_params(
+            10_000,
+            Duration::from_secs(60),
+        );
+        app.access_password.set_password("Layout#99", true).unwrap();
+        let raw = neardesk_protocol::ConnectionTicket::new(
+            *iroh::SecretKey::generate().public().as_bytes(),
+            vec![],
+            vec![],
+            rand::random(),
+        )
+        .encode_string()
+        .unwrap();
+        let _ = app.ui.history.remember(&raw, Some("Layout#99"));
+        app.ui.history.entries[0].saved = true;
+        app.ui.history.entries[0].alias = "Office Mac Studio".into();
+
+        fn collect_texts(shapes: &[epaint::ClippedShape], out: &mut Vec<(Rect, String)>) {
+            for clipped in shapes {
+                let mut stack = vec![&clipped.shape];
+                while let Some(shape) = stack.pop() {
+                    match shape {
+                        epaint::Shape::Vec(v) => stack.extend(v.iter()),
+                        epaint::Shape::Text(text) => {
+                            let content = text.galley.text().trim();
+                            if !content.is_empty() {
+                                let raw = text.visual_bounding_rect();
+                                let visible = raw.intersect(clipped.clip_rect);
+                                if visible.width() > 0. && visible.height() > 0. {
+                                    // Preserve raw horizontal extent so clipped overhang fails the check.
+                                    let rect = Rect::from_min_max(
+                                        pos2(raw.left(), visible.top()),
+                                        pos2(raw.right(), visible.bottom()),
+                                    );
+                                    out.push((rect, content.to_owned()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let ctx = Context::default();
+        crate::fonts::install(&ctx);
+        for (width, height) in [(760., 520.), (840., 560.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            for dark in [false, true] {
+                for language in [Language::English, Language::Chinese] {
+                    app.ui.dark = dark;
+                    app.ui.language = language;
+                    let p = Palette::new(dark);
+
+                    // Check Home (idle and connected with host bar), History, and Password Modal.
+                    for (case_name, connected, page, modal) in [
+                        ("home-idle", false, Page::Home, false),
+                        ("home-connected", true, Page::Home, false),
+                        ("home-modal", false, Page::Home, true),
+                        ("history", false, Page::History, false),
+                        ("settings", false, Page::Settings, false),
+                    ] {
+                        app.ui.page = page;
+                        app.ui.password_modal = modal;
+                        let mut t = SessionTelemetry::default();
+                        t.ticket = Some(raw.clone());
+                        t.local_id = "012345abcdef".into();
+                        t.relay_enabled = true;
+                        t.relay_ready = true;
+                        if connected {
+                            t.state = Status::Connected;
+                            t.control = true;
+                        }
+                        let output = ctx.run_ui(
+                            RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ui| {
+                                Panel::left("navigation")
+                                    .exact_size(192.)
+                                    .resizable(false)
+                                    .show_separator_line(false)
+                                    .frame(Frame::NONE.fill(p.side))
+                                    .show(ui, |ui| app.ui.sidebar(ui, &p));
+                                CentralPanel::no_frame()
+                                    .frame(Frame::NONE.fill(p.bg).inner_margin(28))
+                                    .show(ui, |ui| {
+                                        let mut body = ui.max_rect();
+                                        if connected {
+                                            app.host_bar(ui, &t, &p);
+                                            body.min.y += 48.;
+                                        }
+                                        let ui = &mut ui.new_child(UiBuilder::new().max_rect(body));
+                                        match page {
+                                            Page::Home => app.home(ui, &t, &p),
+                                            Page::History => app.history(ui, &p),
+                                            Page::Settings => {
+                                                ScrollArea::vertical()
+                                                    .auto_shrink([false, true])
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_height(809.);
+                                                        app.settings(ui, &p);
+                                                    });
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                        let mut texts = Vec::new();
+                        collect_texts(&output.shapes, &mut texts);
+                        assert!(
+                            !texts.is_empty(),
+                            "empty render for {case_name} {width}x{height} {language:?}"
+                        );
+                        for (rect, label) in &texts {
+                            assert!(
+                                rect.left() >= -1.
+                                    && rect.right() <= width + 1.
+                                    && rect.top() >= -1.
+                                    && rect.bottom() <= height + 1.,
+                                "clipped text {label:?} at {rect:?} in {case_name} ({width}x{height}, {language:?}, dark={dark})"
+                            );
+                        }
+                        // Skip modal overlap check against dimmed background behind modal.
+                        if !modal && page != Page::Settings {
+                            for i in 0..texts.len() {
+                                for j in (i + 1)..texts.len() {
+                                    let (a, la) = &texts[i];
+                                    let (b, lb) = &texts[j];
+                                    // Allow title's faux-bold 0.8px duplicate stroke on identical text.
+                                    if la == lb && (a.left() - b.left()).abs() <= 1.5 {
+                                        continue;
+                                    }
+                                    let inter = a.intersect(*b);
+                                    assert!(
+                                        inter.width() <= 1. || inter.height() <= 1.,
+                                        "overlapping text {la:?} ({a:?}) and {lb:?} ({b:?}) in {case_name} ({width}x{height}, {language:?}, dark={dark})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

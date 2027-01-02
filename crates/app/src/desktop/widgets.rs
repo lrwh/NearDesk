@@ -60,6 +60,7 @@ pub enum Icon {
     Brand,
     Expand,
     Collapse,
+    Key,
 }
 pub fn icon(ui: &Ui, kind: Icon, center: Pos2, size: f32, c: Color32) {
     let p = ui.painter();
@@ -213,6 +214,12 @@ pub fn icon(ui: &Ui, kind: Icon, center: Pos2, size: f32, c: Color32) {
         }
         Expand => path(&[(5, 9), (12, 16), (19, 9)]),
         Collapse => path(&[(5, 15), (12, 8), (19, 15)]),
+        Key => {
+            arc(8., 12., 4.5, 0., 360.);
+            path(&[(12, 12), (21, 12)]);
+            path(&[(17, 12), (17, 16)]);
+            path(&[(20, 12), (20, 15)]);
+        }
     }
 }
 pub fn rect(ui: &Ui, x: f32, y: f32, w: f32, h: f32) -> Rect {

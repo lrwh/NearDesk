@@ -7,9 +7,11 @@ impl Desktop {
         title(ui, 0., 16., lang.text(Msg::Settings), 22., p.text);
         self.ui.language_picker(ui, p, w - 164., 0.);
         label(ui, 0., 51., lang.text(Msg::SettingsHint), 13., p.sub);
-        fill(ui, rect(ui, 0., 68., w, 126.), 12., p.card);
-        label(ui, 18., 90., lang.text(Msg::RelayUrl), 15., p.text);
-        let r = rect(ui, 18., 110., w - 36., 44.);
+        self.host_password_controls(ui, p, 68., w, true, false);
+        let off = 180.;
+        fill(ui, rect(ui, 0., 68. + off, w, 126.), 12., p.card);
+        label(ui, 18., 90. + off, lang.text(Msg::RelayUrl), 15., p.text);
+        let r = rect(ui, 18., 110. + off, w - 36., 44.);
         fill(ui, r, 10., p.bg);
         let mut field = ui.new_child(UiBuilder::new().max_rect(r));
         if self.opts.no_relay {
@@ -24,16 +26,16 @@ impl Desktop {
                 .vertical_align(Align::Center),
         );
         outline(ui, r, 10., if a.has_focus() { BLUE } else { p.edge });
-        label(ui, 18., 174., lang.text(Msg::NoRelay), 14., p.text);
+        label(ui, 18., 174. + off, lang.text(Msg::NoRelay), 14., p.text);
         if switch(
             ui,
-            rect(ui, w - 63., 162., 44., 24.),
+            rect(ui, w - 63., 162. + off, 44., 24.),
             "direct",
             self.opts.no_relay,
         ) {
             self.opts.no_relay = !self.opts.no_relay
         }
-        label(ui, 0., 222., lang.text(Msg::Mapping), 15., p.text);
+        label(ui, 0., 222. + off, lang.text(Msg::Mapping), 15., p.text);
         for (i, (name, mode)) in [
             (lang.text(Msg::Cross), None),
             (lang.text(Msg::Always), Some(true)),
@@ -42,7 +44,7 @@ impl Desktop {
         .into_iter()
         .enumerate()
         {
-            let r = rect(ui, w - 302. + i as f32 * 102., 205., 98., 34.);
+            let r = rect(ui, w - 302. + i as f32 * 102., 205. + off, 98., 34.);
             let a = hit(ui, r, name);
             let selected = self.opts.swap_cmd_ctrl == mode;
             fill(
@@ -60,25 +62,35 @@ impl Desktop {
                 self.opts.swap_cmd_ctrl = mode
             }
         }
-        label(ui, 0., 242., "Cmd ↔ Ctrl", 12., p.sub);
-        label(ui, 0., 263., lang.text(Msg::Dark), 15., p.text);
-        if switch(ui, rect(ui, w - 44., 251., 44., 24.), "dark", self.ui.dark) {
-            self.ui.theme(ui)
-        }
-        label(ui, 0., 298., lang.text(Msg::Cursor), 15., p.text);
+        label(ui, 0., 242. + off, "Cmd ↔ Ctrl", 12., p.sub);
+        label(ui, 0., 263. + off, lang.text(Msg::Dark), 15., p.text);
         if switch(
             ui,
-            rect(ui, w - 44., 286., 44., 24.),
+            rect(ui, w - 44., 251. + off, 44., 24.),
+            "dark",
+            self.ui.dark,
+        ) {
+            self.ui.theme(ui)
+        }
+        label(ui, 0., 298. + off, lang.text(Msg::Cursor), 15., p.text);
+        if switch(
+            ui,
+            rect(ui, w - 44., 286. + off, 44., 24.),
             "cursor",
             self.ui.hide_cursor,
         ) {
             self.ui.hide_cursor = !self.ui.hide_cursor;
         }
-        label(ui, 0., 333., lang.text(Msg::Sharpen), 15., p.text);
-        if switch(ui, rect(ui, w - 44., 321., 44., 24.), "cas", self.ui.cas) {
+        label(ui, 0., 333. + off, lang.text(Msg::Sharpen), 15., p.text);
+        if switch(
+            ui,
+            rect(ui, w - 44., 321. + off, 44., 24.),
+            "cas",
+            self.ui.cas,
+        ) {
             self.ui.cas = !self.ui.cas;
         }
-        label(ui, 0., 378., lang.text(Msg::Quality), 15., p.text);
+        label(ui, 0., 378. + off, lang.text(Msg::Quality), 15., p.text);
         use crate::session::Quality;
         for (i, (text, preset)) in [
             (lang.text(Msg::Recommended), Quality::Balanced),
@@ -89,7 +101,7 @@ impl Desktop {
         .enumerate()
         {
             let step = (w - 90.) / 3.;
-            let r = rect(ui, 90. + i as f32 * step, 354., step - 4., 48.);
+            let r = rect(ui, 90. + i as f32 * step, 354. + off, step - 4., 48.);
             let a = hit(ui, r, text);
             let selected = self.ui.quality == preset;
             fill(
@@ -116,10 +128,10 @@ impl Desktop {
                 self.ui.quality = preset;
             }
         }
-        let r = rect(ui, 0., 410., w, 42.);
+        let r = rect(ui, 0., 410. + off, w, 42.);
         let a = hit(ui, r, "advanced");
         fill(ui, r, 9., if a.hovered() { p.tint } else { p.card });
-        label(ui, 14., 431., lang.text(Msg::Advanced), 14., p.text);
+        label(ui, 14., 431. + off, lang.text(Msg::Advanced), 14., p.text);
         icon(
             ui,
             if self.ui.advanced {
@@ -135,18 +147,18 @@ impl Desktop {
             self.ui.advanced = !self.ui.advanced
         }
         if self.ui.advanced {
-            label(ui, 0., 476., lang.text(Msg::Fps), 14., p.text);
+            label(ui, 0., 476. + off, lang.text(Msg::Fps), 14., p.text);
             ui.put(
-                rect(ui, 75., 462., 100., 28.),
+                rect(ui, 75., 462. + off, 100., 28.),
                 DragValue::new(&mut self.opts.fps)
                     .range(1..=60)
                     .suffix(" FPS"),
             );
-            label(ui, w / 2., 476., lang.text(Msg::Rate), 14., p.text);
+            label(ui, w / 2., 476. + off, lang.text(Msg::Rate), 14., p.text);
             let mut kbps = self.opts.bitrate_kbps.unwrap_or(0);
             if ui
                 .put(
-                    rect(ui, w / 2. + 74., 462., 160., 28.),
+                    rect(ui, w / 2. + 74., 462. + off, 160., 28.),
                     DragValue::new(&mut kbps)
                         .range(0..=50000)
                         .speed(50.)
@@ -162,11 +174,17 @@ impl Desktop {
             {
                 self.opts.bitrate_kbps = (kbps > 0).then_some(kbps.max(250));
             }
-            if check(ui, 513., lang.text(Msg::Synthetic), self.opts.synthetic, p) {
+            if check(
+                ui,
+                513. + off,
+                lang.text(Msg::Synthetic),
+                self.opts.synthetic,
+                p,
+            ) {
                 self.opts.synthetic = !self.opts.synthetic
             }
         }
-        self.update_settings(ui, p, if self.ui.advanced { 542. } else { 461. });
+        self.update_settings(ui, p, (if self.ui.advanced { 542. } else { 461. }) + off);
     }
 
     fn update_settings(&mut self, ui: &mut Ui, p: &Palette, y: f32) {
@@ -226,7 +244,7 @@ impl Desktop {
             ui.scroll_to_rect(r, None);
         }
     }
-    fn recent_dial(&mut self, raw: String, ctx: &Context) {
+    fn recent_dial(&mut self, raw: String, password: Option<String>, ctx: &Context) {
         if !self
             .session
             .as_ref()
@@ -236,7 +254,15 @@ impl Desktop {
             return;
         }
         self.opts.ticket = raw;
+        self.opts.password = password.unwrap_or_default();
         self.start(Mode::Client, ctx);
+    }
+    fn prefill_for_password(&mut self, raw: String) {
+        self.opts.ticket = raw;
+        self.opts.password.clear();
+        self.ui.page = Page::Home;
+        self.ui.focus_client_password = true;
+        self.ui.notify(Msg::PasswordPrefilled);
     }
     pub(super) fn history_action(&mut self, i: usize, action: Action, ctx: &Context) {
         if self.ui.job.is_some() {
@@ -246,7 +272,18 @@ impl Desktop {
         let e = &mut self.ui.history.entries[i];
         if action == Action::Connect {
             if let Some(raw) = e.ticket.clone().filter(|r| e.matches(r)) {
-                self.recent_dial(raw, ctx);
+                let password = e.password.clone();
+                self.recent_dial(raw, password, ctx);
+                return;
+            }
+            if !e.saved {
+                self.ui.notify(Msg::UpdateFirst);
+                return;
+            }
+        }
+        if action == Action::LoadForPassword {
+            if let Some(raw) = e.ticket.clone().filter(|r| e.matches(r)) {
+                self.prefill_for_password(raw);
                 return;
             }
             if !e.saved {
@@ -259,16 +296,27 @@ impl Desktop {
             return;
         }
         let Some(id) = e.device.clone() else { return };
-        self.ui.job = Some(Job::start(id, action, e.ticket.clone()));
+        let cred = (action == Action::Store)
+            .then(|| {
+                e.ticket.clone().map(|ticket| StoredCredential {
+                    ticket,
+                    password: e.password.clone(),
+                })
+            })
+            .flatten();
+        self.ui.job = Some(Job::start(id, action, cred));
         ctx.request_repaint();
     }
     fn clear_recent(&mut self, i: usize, action: Action) {
         let e = &mut self.ui.history.entries[i];
         if e.matches(&self.opts.ticket) {
             self.opts.ticket.clear();
+            self.opts.password.clear();
         }
         e.saved = false;
+        e.has_password = false;
         e.ticket = None;
+        e.password = None;
         if action == Action::Remove {
             self.ui.history.entries.remove(i);
         }
@@ -300,10 +348,21 @@ impl Desktop {
             return;
         };
         match (job.action, result) {
-            (Action::Connect, Ok(Some(raw))) if self.ui.page == Page::History => {
-                self.recent_dial(raw, ctx)
+            (Action::Connect, Ok(Some(cred))) if self.ui.page == Page::History => {
+                let e = &mut self.ui.history.entries[i];
+                e.ticket = Some(cred.ticket.clone());
+                e.password = cred.password.clone();
+                e.has_password = cred.password.is_some();
+                self.recent_dial(cred.ticket, cred.password, ctx);
             }
-            (Action::Connect, Ok(_)) => (),
+            (Action::LoadForPassword, Ok(Some(cred))) if self.ui.page == Page::History => {
+                let e = &mut self.ui.history.entries[i];
+                e.ticket = Some(cred.ticket.clone());
+                e.password = cred.password.clone();
+                e.has_password = cred.password.is_some();
+                self.prefill_for_password(cred.ticket);
+            }
+            (Action::Connect | Action::LoadForPassword, Ok(_)) => (),
             (Action::Store, Ok(_)) => {
                 self.ui.history.entries[i].saved = true;
                 if self.ui.history.save().is_err() {
@@ -313,7 +372,7 @@ impl Desktop {
                 }
             }
             (action, Ok(_)) => self.clear_recent(i, action),
-            (Action::Connect, Err(_)) => self.ui.notify(Msg::ReadFailed),
+            (Action::Connect | Action::LoadForPassword, Err(_)) => self.ui.notify(Msg::ReadFailed),
             (Action::Store, Err(_)) => self.ui.notify(Msg::StoreFailed),
             (_, Err(_)) => self.ui.notify(Msg::RemoveFailed),
         }
@@ -360,20 +419,23 @@ impl Desktop {
                         .font(FontId::proportional(15.)),
                 );
                 dirty |= edit.changed();
+                let base_state = if e.saved {
+                    lang.text(Msg::Remembered)
+                } else if e.ticket.is_some() {
+                    lang.text(Msg::Temporary)
+                } else {
+                    lang.text(Msg::UpdateNeeded)
+                };
+                let state_text = if e.has_password {
+                    format!("{base_state} · {}", lang.text(Msg::PasswordSavedTag))
+                } else {
+                    base_state.to_owned()
+                };
                 label(
                     ui,
                     16.,
                     59.,
-                    lang.node(
-                        &e.fingerprint,
-                        if e.saved {
-                            lang.text(Msg::Remembered)
-                        } else if e.ticket.is_some() {
-                            lang.text(Msg::Temporary)
-                        } else {
-                            lang.text(Msg::UpdateNeeded)
-                        },
-                    ),
+                    lang.node(&e.fingerprint, &state_text),
                     13.,
                     p.sub,
                 );
@@ -403,9 +465,18 @@ impl Desktop {
                     ) {
                         update = Some(i);
                     }
+                    if tool(
+                        ui,
+                        rect(ui, w - 186., 57., 32., 32.),
+                        lang.text(Msg::EditPasswordHint),
+                        Icon::Key,
+                        p.accent,
+                    ) {
+                        request = Some((i, Action::LoadForPassword));
+                    }
                 }
                 if e.saved || e.ticket.is_some() {
-                    let b = rect(ui, w - 219., 57., 94., 32.);
+                    let b = rect(ui, w - 146., 57., 90., 32.);
                     if hit(ui, b, "store").clicked() {
                         request = Some((
                             i,
@@ -430,7 +501,7 @@ impl Desktop {
                 }
                 if tool(
                     ui,
-                    rect(ui, w - 78., 57., 32., 32.),
+                    rect(ui, w - 48., 57., 32., 32.),
                     lang.text(Msg::Delete),
                     Icon::Trash,
                     RED,
@@ -450,7 +521,8 @@ impl Desktop {
         {
             match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
                 Ok(raw) if self.ui.history.entries[i].matches(raw.trim()) => {
-                    self.recent_dial(raw, ui.ctx())
+                    let password = self.ui.history.entries[i].password.clone();
+                    self.recent_dial(raw.trim().to_owned(), password, ui.ctx());
                 }
                 _ => self.ui.notify(Msg::Mismatch),
             }

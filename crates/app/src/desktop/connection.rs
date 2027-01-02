@@ -23,6 +23,7 @@ fn stage(state: &Status, generation: u64) -> Option<(Msg, Msg, f32)> {
     match state {
         Status::Connecting => Some((Msg::Connecting, Msg::Securing, 0.17)),
         Status::SendingRequest => Some((Msg::Sending, Msg::Secured, 0.42)),
+        Status::VerifyingPassword => Some((Msg::VerifyingPassword, Msg::Secured, 0.66)),
         Status::AwaitingApproval => Some((Msg::Waiting, Msg::Secured, 0.66)),
         Status::Connected if generation == 0 => Some((Msg::WaitingVideo, Msg::Secured, 0.91)),
         _ => None,
@@ -129,6 +130,8 @@ impl Desktop {
                     r.center_bottom() - vec2(0., 33.),
                     if matches!(t.state, Status::Connected) {
                         Msg::EscapeHint
+                    } else if matches!(t.state, Status::VerifyingPassword) {
+                        Msg::VerifyPasswordHint
                     } else {
                         Msg::VerifyLocal
                     },
@@ -275,6 +278,10 @@ fn only_report_completed_handshake_steps() {
         Some((Msg::Connecting, Msg::Securing, 0.17))
     );
     assert_eq!(stage(&Status::SendingRequest, 0).unwrap().0, Msg::Sending);
+    assert_eq!(
+        stage(&Status::VerifyingPassword, 0).unwrap().0,
+        Msg::VerifyingPassword
+    );
     assert_eq!(stage(&Status::AwaitingApproval, 0).unwrap().0, Msg::Waiting);
     let (heading, security, position) = stage(&Status::Connected, 0).unwrap();
     assert_eq!((heading, security), (Msg::WaitingVideo, Msg::Secured));

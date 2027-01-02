@@ -6,8 +6,10 @@ impl Desktop {
         let lang = self.ui.language;
         let w = ui.max_rect().width();
         let h = ui.max_rect().height();
+        let compact = h < 455.;
         let sharing = self.session.is_some() && self.ui.host;
         let live = sharing && t.state == Status::Connected;
+        let pw_status = self.access_password.status();
         title(ui, 0., 16., lang.text(Msg::Share), 20., p.text);
         if switch(ui, rect(ui, 160., 4., 44., 24.), "share", sharing) {
             if sharing {
@@ -26,10 +28,20 @@ impl Desktop {
             }
         } else if t.ticket.is_none() {
             lang.text(Msg::Generating)
+        } else if pw_status.enabled {
+            lang.text(Msg::ListeningPassword)
         } else {
             lang.text(Msg::Listening)
         };
-        let sw = if sharing { 168. } else { 94. };
+        let sw = if sharing {
+            if pw_status.enabled && !live && t.ticket.is_some() {
+                196.
+            } else {
+                168.
+            }
+        } else {
+            94.
+        };
         pill(
             ui,
             rect(ui, w - sw, 3., sw, 26.),
@@ -37,20 +49,27 @@ impl Desktop {
             if sharing { p.accent } else { p.sub },
             if sharing { p.tint } else { p.card },
         );
-        let ch = if h < 450. { 102. } else { 128. };
+        let card_top = 36.;
+        let ch = if compact { 94. } else { 108. };
+        let card_bottom = card_top + ch;
         let split = (w * 0.60).round();
-        fill(ui, rect(ui, 0., 50., w, ch), 12., p.card);
-        fill(ui, rect(ui, split, 70., 1., ch - 40.), 0., p.edge);
-        label(ui, 20., 79., lang.text(Msg::Code), 13., p.sub);
+        fill(ui, rect(ui, 0., card_top, w, ch), 12., p.card);
+        fill(
+            ui,
+            rect(ui, split, card_top + 16., 1., ch - 32.),
+            0.,
+            p.edge,
+        );
+        label(ui, 20., card_top + 19., lang.text(Msg::Code), 13., p.sub);
         label(
             ui,
             split + 20.,
-            79.,
+            card_top + 19.,
             lang.text(Msg::Fingerprint),
             13.,
             p.sub,
         );
-        let y = 50. + ch * 0.54;
+        let y = card_top + ch * 0.53;
         mono(
             ui,
             split + 20.,
@@ -68,12 +87,12 @@ impl Desktop {
         label(
             ui,
             split + 20.,
-            ch + 26.,
+            card_bottom - 15.,
             lang.text(Msg::Trusted),
             12.,
             p.sub,
         );
-        let revoke = rect(ui, split - 121., 65., 112., 28.);
+        let revoke = rect(ui, split - 121., card_top + 6., 112., 26.);
         let action = hit(ui, revoke, "revoke").on_hover_text(lang.text(Msg::RevokeHint));
         if action.hovered() {
             fill(ui, revoke, 6., p.tint);
@@ -94,7 +113,14 @@ impl Desktop {
             return;
         }
         if sharing && let Some(ticket) = &t.ticket {
-            label(ui, 135., ch + 26., lang.text(Msg::Address), 12., p.sub);
+            label(
+                ui,
+                135.,
+                card_bottom - 15.,
+                lang.text(Msg::Address),
+                12.,
+                p.sub,
+            );
             let copied = self
                 .ui
                 .copied
@@ -106,7 +132,7 @@ impl Desktop {
             if !live {
                 if tool(
                     ui,
-                    rect(ui, split - 54., y - 16., 32., 32.),
+                    rect(ui, split - 54., y - 14., 28., 28.),
                     lang.text(Msg::Reveal),
                     Icon::Eye,
                     p.sub,
@@ -114,7 +140,7 @@ impl Desktop {
                     self.ui.reveal = true
                 }
                 let c = if copied { p.ok } else { p.accent };
-                let r = rect(ui, 18., ch + 12., 114., 27.);
+                let r = rect(ui, 18., card_bottom - 27., 114., 24.);
                 let a = hit(ui, r, "copy");
                 if a.hovered() {
                     fill(ui, r, 5., p.tint)
@@ -123,13 +149,13 @@ impl Desktop {
                     ui,
                     if copied { Icon::Check } else { Icon::Copy },
                     r.left_center() + vec2(10., 0.),
-                    16.,
+                    15.,
                     c,
                 );
                 label(
                     ui,
                     41.,
-                    ch + 26.,
+                    card_bottom - 15.,
                     if copied {
                         lang.text(Msg::Copied)
                     } else {
@@ -175,13 +201,20 @@ impl Desktop {
                         });
                 }
             } else {
-                label(ui, 20., ch + 26., lang.text(Msg::RefreshEnds), 12., p.sub);
+                label(
+                    ui,
+                    20.,
+                    card_bottom - 15.,
+                    lang.text(Msg::RefreshEnds),
+                    12.,
+                    p.sub,
+                );
             }
         } else {
             label(
                 ui,
                 20.,
-                y + 4.,
+                y + 2.,
                 if sharing {
                     lang.text(Msg::Initializing)
                 } else {
@@ -195,13 +228,19 @@ impl Desktop {
             label(
                 ui,
                 20.,
-                ch + 26.,
+                card_bottom - 15.,
                 lang.text(Msg::RevokeHintShort),
                 12.,
                 p.sub,
             );
         }
-        if check(ui, ch + 76., lang.text(Msg::Sync), self.ui.clipboard, p) {
+        if check(
+            ui,
+            card_bottom + 14.,
+            lang.text(Msg::Sync),
+            self.ui.clipboard,
+            p,
+        ) {
             self.toggle_clipboard()
         }
         if sharing {
@@ -225,17 +264,93 @@ impl Desktop {
                 )
             };
             ui.painter().text(
-                ui.max_rect().min + vec2(w, ch + 76.),
+                ui.max_rect().min + vec2(w, card_bottom + 14.),
                 Align2::RIGHT_CENTER,
                 label_text,
                 FontId::proportional(13.),
                 color,
             );
         }
-        let bottom = h - 70.;
-        let lower = ((ch + 110. + bottom - 145.) * 0.5).round().max(ch + 116.);
-        fill(ui, rect(ui, 0., lower - 24., w, 1.), 0., p.line);
-        title(ui, 0., lower + 12., lang.text(Msg::Assist), 20., p.text);
+
+        // Compact host access password status & quick entry row.
+        let pw_y = card_bottom + 38.;
+        icon(
+            ui,
+            Icon::Key,
+            rect(ui, 0., pw_y - 9., 18., 18.).center(),
+            16.,
+            if pw_status.enabled { p.ok } else { p.sub },
+        );
+        let pw_label = label(ui, 24., pw_y, lang.text(Msg::AccessPassword), 14., p.text);
+        let sw_x = (24. + pw_label.width() + 10.).max(142.);
+        if switch(
+            ui,
+            rect(ui, sw_x, pw_y - 11., 44., 22.),
+            "home_pwd_toggle",
+            pw_status.enabled,
+        ) {
+            self.toggle_host_password(true);
+        }
+        let (pw_pill_text, pw_pill_fg, pw_pill_bg) = if pw_status.enabled {
+            (lang.text(Msg::Enabled), p.ok, GREEN.gamma_multiply(0.12))
+        } else if pw_status.has_password {
+            (lang.text(Msg::AccessPasswordOff), p.sub, p.card)
+        } else {
+            (lang.text(Msg::AccessPasswordUnset), p.sub, p.card)
+        };
+        pill(
+            ui,
+            rect(ui, sw_x + 52., pw_y - 11., 66., 22.),
+            pw_pill_text,
+            pw_pill_fg,
+            pw_pill_bg,
+        );
+        let manage_r = rect(ui, w - 112., pw_y - 13., 112., 26.);
+        let manage_hit = hit(ui, manage_r, "home_pwd_manage");
+        fill(
+            ui,
+            manage_r,
+            7.,
+            if manage_hit.hovered() { p.tint } else { p.card },
+        );
+        centered(
+            ui,
+            manage_r,
+            lang.text(if pw_status.has_password {
+                Msg::ManagePassword
+            } else {
+                Msg::SetPassword
+            }),
+            13.,
+            p.accent,
+        );
+        if manage_hit.clicked() {
+            self.ui.password_modal = true;
+        }
+        if self.ui.password_modal && t.pending.is_none() {
+            Modal::new("access_password_modal".into())
+                .backdrop_color(Color32::from_black_alpha(105))
+                .frame(
+                    Frame::NONE
+                        .fill(p.bg)
+                        .corner_radius(16.)
+                        .inner_margin(24)
+                        .shadow(ui.ctx().global_style().visuals.window_shadow),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.set_min_size(vec2(456., 162.));
+                    self.host_password_controls(ui, p, 0., 456., false, true);
+                });
+        }
+
+        let top_end = pw_y + 15.;
+        let bottom_h = if compact { 62. } else { 70. };
+        let bottom = h - bottom_h;
+        let client_block = if compact { 130. } else { 138. };
+        let lower =
+            (top_end + 16. + ((bottom - top_end - 16. - client_block).max(0.) * 0.5)).round();
+        fill(ui, rect(ui, 0., lower - 12., w, 1.), 0., p.line);
+        title(ui, 0., lower + 6., lang.text(Msg::Assist), 20., p.text);
         let (mode, ready) = if self.opts.no_relay {
             (lang.text(Msg::Direct), lang.text(Msg::DirectMode))
         } else if self
@@ -251,13 +366,14 @@ impl Desktop {
         icon(
             ui,
             Icon::Shield,
-            rect(ui, w - 272., lower + 2., 20., 20.).center(),
+            rect(ui, w - 272., lower - 4., 20., 20.).center(),
             18.,
             p.ok,
         );
-        label(ui, w - 248., lower + 12., lang.security(ready), 13., p.ok);
-        let iy = lower + 46.;
-        let r = rect(ui, 0., iy, w - 140., 44.);
+        label(ui, w - 248., lower + 6., lang.security(ready), 13., p.ok);
+        let iy = lower + 28.;
+        let ih = if compact { 36. } else { 40. };
+        let r = rect(ui, 0., iy, w - 140., ih);
         let edit = ui.put(
             r.shrink2(vec2(12., 3.)).with_max_x(r.right() - 72.),
             TextEdit::singleline(&mut self.opts.ticket)
@@ -270,7 +386,7 @@ impl Desktop {
         outline(ui, r, 10., if edit.has_focus() { BLUE } else { p.edge });
         if tool(
             ui,
-            rect(ui, w - 180., iy + 5., 34., 34.),
+            rect(ui, w - 180., iy + (ih - 32.) * 0.5, 34., 32.),
             lang.text(Msg::Paste),
             Icon::Paste,
             p.accent,
@@ -283,7 +399,7 @@ impl Desktop {
         if !self.opts.ticket.is_empty()
             && tool(
                 ui,
-                rect(ui, w - 214., iy + 5., 32., 34.),
+                rect(ui, w - 214., iy + (ih - 32.) * 0.5, 32., 32.),
                 lang.text(Msg::Clear),
                 Icon::Clear,
                 p.sub,
@@ -291,7 +407,62 @@ impl Desktop {
         {
             self.opts.ticket.clear()
         }
-        let connect = rect(ui, w - 128., iy, 128., 44.);
+
+        // Optional client access password input row.
+        let py = iy + ih + 8.;
+        let ph = if compact { 34. } else { 36. };
+        let pr = rect(ui, 0., py, w, ph);
+        let pwd_edit = ui.put(
+            pr.shrink2(vec2(12., 3.)).with_max_x(pr.right() - 72.),
+            TextEdit::singleline(&mut self.opts.password)
+                .password(!self.ui.show_client_password)
+                .char_limit(access_password::MAX_PASSWORD_CHARS)
+                .hint_text(lang.text(Msg::ClientPasswordHint))
+                .font(FontId::proportional(13.))
+                .vertical_align(Align::Center)
+                .frame(Frame::NONE),
+        );
+        if std::mem::take(&mut self.ui.focus_client_password) {
+            pwd_edit.request_focus();
+        }
+        outline(
+            ui,
+            pr,
+            10.,
+            if pwd_edit.has_focus() { BLUE } else { p.edge },
+        );
+        if tool(
+            ui,
+            rect(ui, w - 38., py + (ph - 30.) * 0.5, 32., 30.),
+            lang.text(if self.ui.show_client_password {
+                Msg::HidePassword
+            } else {
+                Msg::ShowPassword
+            }),
+            if self.ui.show_client_password {
+                Icon::Hide
+            } else {
+                Icon::Eye
+            },
+            p.sub,
+        ) {
+            self.ui.show_client_password = !self.ui.show_client_password;
+        }
+        if !self.opts.password.is_empty()
+            && tool(
+                ui,
+                rect(ui, w - 70., py + (ph - 30.) * 0.5, 30., 30.),
+                lang.text(Msg::Clear),
+                Icon::Clear,
+                p.sub,
+            )
+        {
+            self.opts.password.clear();
+        }
+
+        let connect = rect(ui, w - 128., iy, 128., ih);
+        let enter_connect = (edit.lost_focus() || pwd_edit.lost_focus())
+            && ui.ctx().input(|i| i.key_pressed(Key::Enter));
         if !self.can_dial() {
             fill(ui, connect, 10., BLUE.gamma_multiply(0.42));
             centered(ui, connect, lang.text(Msg::Connect), 16., WHITE);
@@ -299,14 +470,12 @@ impl Desktop {
                 ui.interact(connect, ui.id().with("busy"), Sense::hover())
                     .on_hover_text(lang.text(Msg::Busy));
             }
-        } else if button(ui, connect, lang.text(Msg::Connect), BLUE)
-            || (edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)))
-        {
+        } else if button(ui, connect, lang.text(Msg::Connect), BLUE) || enter_connect {
             self.start(Mode::Client, ui.ctx())
         }
         if check(
             ui,
-            iy + 68.,
+            py + ph + 14.,
             lang.text(Msg::AutoMap),
             self.opts.swap_cmd_ctrl.unwrap_or(true),
             p,
@@ -346,17 +515,17 @@ impl Desktop {
         .enumerate()
         {
             let x = i as f32 * (cw + 12.);
-            let r = rect(ui, x, bottom, cw, 70.);
+            let r = rect(ui, x, bottom, cw, bottom_h);
             let a = hit(ui, r, name);
             if a.hovered() {
                 fill(ui, r, 10., p.card)
             }
             outline(ui, r, 10., if a.hovered() { BLUE } else { p.line });
-            let badge = rect(ui, x + 14., bottom + 18., 34., 34.);
+            let badge = rect(ui, x + 14., bottom + (bottom_h - 34.) * 0.5, 34., 34.);
             fill(ui, badge, 10., p.tint);
             icon(ui, symbol, badge.center(), 19., p.accent);
-            label(ui, x + 59., bottom + 24., name, 14., p.text);
-            label(ui, x + 59., bottom + 46., value, 12., p.sub);
+            label(ui, x + 59., bottom + bottom_h * 0.36, name, 14., p.text);
+            label(ui, x + 59., bottom + bottom_h * 0.68, value, 12., p.sub);
             if a.clicked() {
                 match i {
                     0 => self.ui.page = Page::Settings,
