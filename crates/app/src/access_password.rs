@@ -20,6 +20,7 @@ const MIN_STORED_ITERATIONS: u32 = 10_000;
 const MAX_STORED_ITERATIONS: u32 = 2_000_000;
 pub const MAX_FAILED_ATTEMPTS: u32 = 5;
 pub const LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+pub const MAX_CONCURRENT_PBKDF2: usize = 2;
 
 // Ambiguous characters (0, O, 1, I, l) are excluded for human readability.
 const GENERATED_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -32,7 +33,8 @@ pub enum PasswordValidationError {
     InvalidChars,
 }
 
-/// Validates a newly configured host access password.
+/// Validates a newly configured host access password (6–64 visible characters,
+/// at most 128 UTF-8 bytes, no whitespace or control characters).
 pub fn validate_new_password(password: &str) -> Result<(), PasswordValidationError> {
     if password
         .chars()
@@ -117,15 +119,18 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8;
     out
 }
 
+/// Compares two 32-byte digests by accumulating XOR differences across all bytes
+/// without early exit. `black_box` acts as a best-effort compiler barrier against
+/// short-circuit optimization (not a hardware microarchitectural guarantee).
 fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
     std::hint::black_box(diff) == 0
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     enabled: bool,
@@ -164,10 +169,12 @@ pub enum VerifyOutcome {
 pub struct AccessPasswordStatus {
     pub has_password: bool,
     pub enabled: bool,
+    pub unavailable: bool,
 }
 
 struct State {
     record: Record,
+    storage_error: Option<String>,
     generation: u64,
     failed_attempts: u32,
     locked_until: Option<Instant>,
@@ -178,6 +185,9 @@ pub struct AccessPasswordStore {
     path: Option<PathBuf>,
     iterations: u32,
     lockout_duration: Duration,
+    /// Caps concurrent PBKDF2 `spawn_blocking` tasks so rapid connect/drop bursts
+    /// cannot queue unbounded CPU work.
+    pub verify_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for AccessPasswordStore {
@@ -186,6 +196,7 @@ impl std::fmt::Debug for AccessPasswordStore {
         f.debug_struct("AccessPasswordStore")
             .field("has_password", &status.has_password)
             .field("enabled", &status.enabled)
+            .field("unavailable", &status.unavailable)
             .finish()
     }
 }
@@ -201,6 +212,7 @@ impl AccessPasswordStore {
         Self {
             state: Mutex::new(State {
                 record: Record::default(),
+                storage_error: None,
                 generation: 0,
                 failed_attempts: 0,
                 locked_until: None,
@@ -208,6 +220,7 @@ impl AccessPasswordStore {
             path: None,
             iterations: DEFAULT_ITERATIONS,
             lockout_duration: LOCKOUT_DURATION,
+            verify_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PBKDF2)),
         }
     }
 
@@ -216,6 +229,7 @@ impl AccessPasswordStore {
         Arc::new(Self {
             state: Mutex::new(State {
                 record: Record::default(),
+                storage_error: None,
                 generation: 0,
                 failed_attempts: 0,
                 locked_until: None,
@@ -223,47 +237,46 @@ impl AccessPasswordStore {
             path: None,
             iterations,
             lockout_duration,
+            verify_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PBKDF2)),
         })
     }
 
-    pub fn desktop() -> Arc<Self> {
-        let path = crate::history::config().map(|p| p.with_file_name("access_password.json"));
-        match Self::open(path) {
+    /// Opens the password store under an already-acquired `Identity` exclusive lock.
+    /// Real filesystem I/O errors are never silently downgraded to an in-memory store:
+    /// they place the store in a fail-closed unavailable state where reads stay disabled
+    /// and writes return `Err` until `reload()` succeeds.
+    pub fn open_locked(path: Option<PathBuf>) -> Arc<Self> {
+        match Self::open(path.clone()) {
             Ok(store) => store,
             Err(e) => {
-                tracing::warn!("无法加载访问密码配置，已回退为关闭状态: {e}");
-                Arc::new(Self::in_memory())
+                tracing::warn!("访问密码配置读取失败（安全关闭且禁止写入）: {e}");
+                Arc::new(Self {
+                    state: Mutex::new(State {
+                        record: Record::default(),
+                        storage_error: Some(e.to_string()),
+                        generation: 0,
+                        failed_attempts: 0,
+                        locked_until: None,
+                    }),
+                    path,
+                    iterations: DEFAULT_ITERATIONS,
+                    lockout_duration: LOCKOUT_DURATION,
+                    verify_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PBKDF2)),
+                })
             }
         }
     }
 
     pub fn open(path: Option<PathBuf>) -> io::Result<Arc<Self>> {
-        let mut record = Record::default();
-        if let Some(path) = &path {
-            ensure_private_dir(path)?;
-            if check_file(path)? {
-                let file = File::open(path)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                }
-                let mut bytes = Vec::new();
-                file.take(4097).read_to_end(&mut bytes)?;
-                let loaded = (bytes.len() <= 4096)
-                    .then(|| serde_json::from_slice::<Record>(&bytes).ok())
-                    .flatten()
-                    .filter(Record::valid);
-                if let Some(valid) = loaded {
-                    record = valid;
-                } else {
-                    tracing::warn!("访问密码配置损坏，已重置为未开启状态");
-                }
-            }
-        }
+        let record = if let Some(path) = &path {
+            read_record(path)?
+        } else {
+            Record::default()
+        };
         Ok(Arc::new(Self {
             state: Mutex::new(State {
                 record,
+                storage_error: None,
                 generation: 0,
                 failed_attempts: 0,
                 locked_until: None,
@@ -271,14 +284,49 @@ impl AccessPasswordStore {
             path,
             iterations: DEFAULT_ITERATIONS,
             lockout_duration: LOCKOUT_DURATION,
+            verify_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PBKDF2)),
         }))
+    }
+
+    /// Reloads the latest on-disk password state from `access_password.json`.
+    /// Must only be called by the instance holding `host_identity.lock`.
+    pub fn reload(&self) -> io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let mut state = self.state.lock();
+        match read_record(path) {
+            Ok(record) => {
+                let hash_changed = state.record.salt != record.salt
+                    || state.record.hash != record.hash
+                    || state.record.iterations != record.iterations;
+                if state.record != record || state.storage_error.is_some() {
+                    state.record = record;
+                    state.storage_error = None;
+                    state.generation = state.generation.wrapping_add(1);
+                    if hash_changed {
+                        state.failed_attempts = 0;
+                        state.locked_until = None;
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                state.record = Record::default();
+                state.storage_error = Some(e.to_string());
+                state.generation = state.generation.wrapping_add(1);
+                Err(e)
+            }
+        }
     }
 
     pub fn status(&self) -> AccessPasswordStatus {
         let state = self.state.lock();
+        let unavailable = state.storage_error.is_some();
         AccessPasswordStatus {
-            has_password: state.record.has_password(),
-            enabled: state.record.enabled && state.record.has_password(),
+            has_password: !unavailable && state.record.has_password(),
+            enabled: !unavailable && state.record.enabled && state.record.has_password(),
+            unavailable,
         }
     }
 
@@ -297,8 +345,19 @@ impl AccessPasswordStore {
             hash: Some(hash),
         };
         let mut state = self.state.lock();
+        if let Some(err) = &state.storage_error {
+            // Re-validate disk storage before refusing; do not pretend success on broken I/O.
+            if let Some(path) = &self.path
+                && let Err(e) = read_record(path)
+            {
+                state.storage_error = Some(e.to_string());
+                return Err(e);
+            }
+            let _ = err;
+        }
         self.save(&next)?;
         state.record = next;
+        state.storage_error = None;
         state.generation = state.generation.wrapping_add(1);
         state.failed_attempts = 0;
         state.locked_until = None;
@@ -307,6 +366,9 @@ impl AccessPasswordStore {
 
     pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
         let mut state = self.state.lock();
+        if let Some(err) = &state.storage_error {
+            return Err(io::Error::other(err.clone()));
+        }
         if enabled && !state.record.has_password() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -326,6 +388,9 @@ impl AccessPasswordStore {
 
     pub fn clear_password(&self) -> io::Result<()> {
         let mut state = self.state.lock();
+        if let Some(err) = &state.storage_error {
+            return Err(io::Error::other(err.clone()));
+        }
         let next = Record::default();
         self.save(&next)?;
         state.record = next;
@@ -335,13 +400,39 @@ impl AccessPasswordStore {
         Ok(())
     }
 
+    /// Fast non-blocking check run before acquiring a PBKDF2 concurrency permit.
+    /// Returns `Some(outcome)` when the request can be rejected immediately without
+    /// spawning blocking CPU work.
+    pub fn precheck(&self, candidate: &str) -> Option<VerifyOutcome> {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        if state.storage_error.is_some() || !state.record.enabled || !state.record.has_password() {
+            return Some(VerifyOutcome::Disabled);
+        }
+        if let Some(until) = state.locked_until {
+            if now < until {
+                return Some(VerifyOutcome::RateLimited);
+            }
+            state.locked_until = None;
+        }
+        if !is_valid_wire_access_password(candidate) {
+            self.record_failure(&mut state, now);
+            return Some(VerifyOutcome::WrongPassword);
+        }
+        None
+    }
+
     /// Verifies a candidate password against the stored salted hash.
-    /// Call this inside `tokio::task::spawn_blocking` to avoid blocking async workers.
+    /// Call this inside `tokio::task::spawn_blocking` while holding a permit from
+    /// [`Self::verify_permits`] to avoid blocking async workers or saturating CPU.
     pub fn verify(&self, candidate: &str) -> VerifyOutcome {
         let now = Instant::now();
         let (salt, iterations, expected_hash, generation) = {
             let mut state = self.state.lock();
-            if !state.record.enabled || !state.record.has_password() {
+            if state.storage_error.is_some()
+                || !state.record.enabled
+                || !state.record.has_password()
+            {
                 return VerifyOutcome::Disabled;
             }
             if let Some(until) = state.locked_until {
@@ -366,7 +457,7 @@ impl AccessPasswordStore {
         let matched = constant_time_eq(&computed, &expected_hash);
 
         let mut state = self.state.lock();
-        if !state.record.enabled || !state.record.has_password() {
+        if state.storage_error.is_some() || !state.record.enabled || !state.record.has_password() {
             return VerifyOutcome::Disabled;
         }
         if state.generation != generation {
@@ -400,7 +491,7 @@ impl AccessPasswordStore {
     fn save(&self, record: &Record) -> io::Result<()> {
         if let Some(path) = &self.path {
             let dir = ensure_private_dir(path)?;
-            check_file(path)?;
+            check_target_before_replace(path)?;
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             #[cfg(unix)]
             {
@@ -413,6 +504,67 @@ impl AccessPasswordStore {
             tmp.persist(path)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    opts.custom_flags(0x20000); // O_NOFOLLOW on Linux x86_64
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(0x0100); // O_NOFOLLOW on macOS
+    opts.open(path)
+}
+
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("无效访问密码文件"));
+    }
+    File::open(path)
+}
+
+fn read_record(path: &Path) -> io::Result<Record> {
+    ensure_private_dir(path)?;
+    let file = match open_no_follow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Record::default()),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("无效访问密码文件"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() != 1 {
+            return Err(io::Error::other("访问密码文件存在硬链接"));
+        }
+        // Verify the opened descriptor still matches the non-symlink directory entry
+        // (guards architectures without a compile-time O_NOFOLLOW constant too).
+        let lmeta = path.symlink_metadata()?;
+        if !lmeta.is_file() || lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
+            return Err(io::Error::other("无效访问密码文件"));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    let loaded = (bytes.len() <= 4096)
+        .then(|| serde_json::from_slice::<Record>(&bytes).ok())
+        .flatten()
+        .filter(Record::valid);
+    if let Some(valid) = loaded {
+        Ok(valid)
+    } else {
+        tracing::warn!("访问密码配置损坏，已重置为未开启状态");
+        Ok(Record::default())
     }
 }
 
@@ -439,7 +591,7 @@ fn ensure_private_dir(path: &Path) -> io::Result<&Path> {
     Ok(dir)
 }
 
-fn check_file(path: &Path) -> io::Result<bool> {
+fn check_target_before_replace(path: &Path) -> io::Result<()> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => {
             #[cfg(unix)]
@@ -449,10 +601,10 @@ fn check_file(path: &Path) -> io::Result<bool> {
                     return Err(io::Error::other("访问密码文件存在硬链接"));
                 }
             }
-            Ok(true)
+            Ok(())
         }
         Ok(_) => Err(io::Error::other("无效访问密码文件")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -589,6 +741,7 @@ mod tests {
             AccessPasswordStatus {
                 has_password: false,
                 enabled: false,
+                unavailable: false,
             }
         );
         assert!(store.set_enabled(true).is_err());
@@ -599,6 +752,7 @@ mod tests {
             AccessPasswordStatus {
                 has_password: true,
                 enabled: true,
+                unavailable: false,
             }
         );
         #[cfg(unix)]
@@ -621,10 +775,11 @@ mod tests {
             AccessPasswordStatus {
                 has_password: false,
                 enabled: false,
+                unavailable: false,
             }
         );
 
-        // Corrupt or invalid JSON falls back to disabled/unset.
+        // Corrupt or invalid JSON falls back to disabled/unset without marking unavailable.
         let invalid = Record {
             enabled: true,
             salt: None,
@@ -639,17 +794,31 @@ mod tests {
                 AccessPasswordStatus {
                     has_password: false,
                     enabled: false,
+                    unavailable: false,
                 }
             );
             assert_eq!(loaded.verify("anything"), VerifyOutcome::Disabled);
         }
 
-        // Symlink and hard-link rejection on Unix.
+        // Real filesystem I/O failures (directory, symlink, hardlink) return Err
+        // and open_locked enters unavailable fail-closed state (never silent in-memory Ok).
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(AccessPasswordStore::open(Some(path.clone())).is_err());
+        let broken = AccessPasswordStore::open_locked(Some(path.clone()));
+        assert!(broken.status().unavailable);
+        assert_eq!(broken.verify("DeskPass!88"), VerifyOutcome::Disabled);
+        assert!(broken.set_password("DeskPass!88", true).is_err());
+        assert!(broken.set_enabled(true).is_err());
+        assert!(broken.clear_password().is_err());
+        fs::remove_dir(&path)?;
+        assert!(broken.reload().is_ok());
+        assert!(!broken.status().unavailable);
+
         #[cfg(unix)]
         {
             let other = dir.path().join("other.json");
             fs::write(&other, b"unchanged")?;
-            fs::remove_file(&path)?;
             std::os::unix::fs::symlink(&other, &path)?;
             assert!(AccessPasswordStore::open(Some(path.clone())).is_err());
             fs::remove_file(&path)?;
@@ -676,10 +845,12 @@ mod tests {
             assert_eq!(store.verify("wrong2"), VerifyOutcome::WrongPassword);
         }
         // Even the right password is rejected while locked out.
+        assert_eq!(store.precheck("Secret99"), Some(VerifyOutcome::RateLimited));
         assert_eq!(store.verify("Secret99"), VerifyOutcome::RateLimited);
 
         // Wait for lockout window to expire.
         std::thread::sleep(Duration::from_millis(140));
+        assert_eq!(store.precheck("Secret99"), None);
         assert_eq!(store.verify("Secret99"), VerifyOutcome::Accepted);
 
         // Trigger lockout again, then reset password clears lockout immediately.
@@ -689,5 +860,29 @@ mod tests {
         assert_eq!(store.verify("Secret99"), VerifyOutcome::RateLimited);
         store.set_password("NewPass77", true).unwrap();
         assert_eq!(store.verify("NewPass77"), VerifyOutcome::Accepted);
+    }
+
+    #[test]
+    fn reload_picks_up_disk_rotation_and_precheck_bounds_permits() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("access_password.json");
+        let a = AccessPasswordStore::open(Some(path.clone()))?;
+        let b = AccessPasswordStore::open(Some(path.clone()))?;
+        assert_eq!(a.verify_permits.available_permits(), MAX_CONCURRENT_PBKDF2);
+        a.set_password("First#11", true)?;
+        assert_eq!(b.precheck("First#11"), Some(VerifyOutcome::Disabled));
+        b.reload()?;
+        assert_eq!(b.precheck("First#11"), None);
+        assert_eq!(b.verify("First#11"), VerifyOutcome::Accepted);
+        a.set_password("Second#22", true)?;
+        b.reload()?;
+        assert_eq!(b.verify("First#11"), VerifyOutcome::WrongPassword);
+        assert_eq!(b.verify("Second#22"), VerifyOutcome::Accepted);
+        // Invalid wire password fails fast in precheck without needing PBKDF2 permits.
+        let _p1 = b.verify_permits.try_acquire().unwrap();
+        let _p2 = b.verify_permits.try_acquire().unwrap();
+        assert!(b.verify_permits.try_acquire().is_err());
+        assert_eq!(b.precheck("bad\npass"), Some(VerifyOutcome::WrongPassword));
+        Ok(())
     }
 }

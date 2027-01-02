@@ -191,7 +191,7 @@ fn main() -> anyhow::Result<()> {
 struct Desktop {
     permissions: Option<permissions::Permissions>,
     identity: Option<Arc<identity::Identity>>,
-    access_password: Arc<access_password::AccessPasswordStore>,
+    password_device: Option<String>,
     refreshing: bool,
     resume_host_after_client: bool,
     ui: desktop::State,
@@ -230,7 +230,7 @@ impl Desktop {
             permissions: permissions::Permissions::detect(),
             resume_host_after_client: false,
             identity: identity::Identity::desktop().ok(),
-            access_password: access_password::AccessPasswordStore::desktop(),
+            password_device: None,
             refreshing: false,
             ui: Default::default(),
             handle,
@@ -244,11 +244,45 @@ impl Desktop {
             input_epoch: 0,
         }
     }
+    fn clear_client_password(&mut self) {
+        self.opts.password.clear();
+        self.password_device = None;
+    }
+    fn bind_client_password(&mut self, ticket: &str, password: Option<String>) {
+        if let Some(pwd) = password.filter(|p| !p.is_empty())
+            && let Some(dev) = history::device(ticket.trim())
+        {
+            self.opts.password = pwd;
+            self.password_device = Some(dev);
+        } else {
+            self.clear_client_password();
+        }
+    }
+    fn bound_client_password(&mut self) -> Option<String> {
+        if self.opts.password.is_empty() {
+            self.password_device = None;
+            return None;
+        }
+        let target = history::device(self.opts.ticket.trim());
+        if target.is_some() && target == self.password_device {
+            Some(self.opts.password.clone())
+        } else {
+            self.clear_client_password();
+            None
+        }
+    }
+    fn try_acquire_identity(&mut self) -> Option<Arc<identity::Identity>> {
+        if self.identity.is_none() {
+            self.identity = identity::Identity::desktop().ok();
+        }
+        self.identity.clone()
+    }
     fn can_dial(&self) -> bool {
         !self.opts.ticket.trim().is_empty()
             && self.session.as_ref().is_none_or(ActiveSession::can_suspend)
     }
     fn start(&mut self, mode: Mode, ctx: &egui::Context) {
+        let mut client_password = None;
         if mode == Mode::Client {
             if self.opts.ticket.trim().is_empty() {
                 return;
@@ -261,9 +295,22 @@ impl Desktop {
                 self.refreshing = false;
             }
             self.opts.ticket = self.opts.ticket.trim().to_owned();
+            client_password = self.bound_client_password();
         } else if self.session.is_some() {
             return;
         }
+        let host_identity = if mode == Mode::Host {
+            let Some(identity) = self.try_acquire_identity() else {
+                self.ui.notify(language::Msg::LoadFailed);
+                return;
+            };
+            if identity.access_password.reload().is_err() {
+                self.ui.notify(language::Msg::PasswordStorageError);
+            }
+            Some(identity)
+        } else {
+            None
+        };
         self.ui.begin(mode);
         let ctx = ctx.clone();
         let repaint = Arc::new(move || ctx.request_repaint());
@@ -284,31 +331,26 @@ impl Desktop {
         self.view = Default::default();
         self.latest = LatestFrameSlot::new();
         self.session = Some(match mode {
-            Mode::Host => session::start_host_session(
-                &self.handle,
-                HostOptions {
-                    identity: {
-                        if self.identity.is_none() {
-                            self.identity = identity::Identity::desktop().ok();
-                        }
-                        let Some(identity) = self.identity.clone() else {
-                            self.ui.notify(language::Msg::LoadFailed);
-                            return;
-                        };
-                        identity
+            Mode::Host => {
+                let identity = host_identity.expect("checked");
+                let access_password = identity.access_password.clone();
+                session::start_host_session(
+                    &self.handle,
+                    HostOptions {
+                        identity,
+                        access_password,
+                        clipboard: self.ui.clipboard,
+                        relay,
+                        force_synthetic: o.synthetic,
+                        static_pattern: o.static_pattern,
+                        synthetic_width: o.width,
+                        synthetic_height: o.height,
+                        target_fps: o.fps,
+                        bitrate_kbps: o.bitrate_kbps,
                     },
-                    access_password: self.access_password.clone(),
-                    clipboard: self.ui.clipboard,
-                    relay,
-                    force_synthetic: o.synthetic,
-                    static_pattern: o.static_pattern,
-                    synthetic_width: o.width,
-                    synthetic_height: o.height,
-                    target_fps: o.fps,
-                    bitrate_kbps: o.bitrate_kbps,
-                },
-                repaint,
-            ),
+                    repaint,
+                )
+            }
             Mode::Client => session::start_client_session(
                 &self.handle,
                 ClientOptions {
@@ -322,7 +364,7 @@ impl Desktop {
                     mapping: o.swap_cmd_ctrl,
                     relay,
                     ticket: o.ticket.clone(),
-                    password: (!o.password.is_empty()).then(|| o.password.clone()),
+                    password: client_password,
                 },
                 self.latest.clone(),
                 repaint,

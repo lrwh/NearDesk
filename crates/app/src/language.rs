@@ -272,6 +272,11 @@ messages! {
     PasswordSavedTag => "Password", "已存密码";
     EditPasswordHint => "Change password and reconnect", "修改密码并连接";
     PasswordPrefilled => "Ticket loaded. Enter the new password or leave blank for 30 s approval.", "已回填连接码，请输入新密码或留空走 30 秒确认";
+    PasswordLockedSharing => "End the current sharing session before changing the access password.", "请先结束当前共享后再修改访问密码";
+    PasswordAnotherInstance => "Close other NearDesk instances before managing the access password.", "请先关闭其他 NearDesk 实例后再管理访问密码";
+    PasswordStorageError => "Access password storage unavailable. Check configuration permissions.", "访问密码存储不可用，请检查配置目录权限或文件状态";
+    PasswordUnavailable => "Unavailable", "不可用";
+    StoreRolledBack => "Could not save history. Reverted the new credential store entry.", "历史保存失败，已回滚本次系统凭据写入";
 }
 impl Language {
     pub fn countdown(self, seconds: u32) -> String {

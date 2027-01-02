@@ -1,13 +1,14 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn settings(&mut self, ui: &mut Ui, p: &Palette) {
+    pub(super) fn settings(&mut self, ui: &mut Ui, t: &SessionTelemetry, p: &Palette) {
         let lang = self.ui.language;
         let w = ui.max_rect().width();
         title(ui, 0., 16., lang.text(Msg::Settings), 22., p.text);
         self.ui.language_picker(ui, p, w - 164., 0.);
         label(ui, 0., 51., lang.text(Msg::SettingsHint), 13., p.sub);
-        self.host_password_controls(ui, p, 68., w, true, false);
+        let locked = self.host_password_locked(t);
+        self.host_password_controls(ui, p, 68., w, false, locked);
         let off = 180.;
         fill(ui, rect(ui, 0., 68. + off, w, 126.), 12., p.card);
         label(ui, 18., 90. + off, lang.text(Msg::RelayUrl), 15., p.text);
@@ -253,13 +254,13 @@ impl Desktop {
             self.ui.notify(Msg::EndFirst);
             return;
         }
+        self.bind_client_password(&raw, password);
         self.opts.ticket = raw;
-        self.opts.password = password.unwrap_or_default();
         self.start(Mode::Client, ctx);
     }
     fn prefill_for_password(&mut self, raw: String) {
         self.opts.ticket = raw;
-        self.opts.password.clear();
+        self.clear_client_password();
         self.ui.page = Page::Home;
         self.ui.focus_client_password = true;
         self.ui.notify(Msg::PasswordPrefilled);
@@ -308,11 +309,11 @@ impl Desktop {
         ctx.request_repaint();
     }
     fn clear_recent(&mut self, i: usize, action: Action) {
-        let e = &mut self.ui.history.entries[i];
-        if e.matches(&self.opts.ticket) {
+        if self.ui.history.entries[i].matches(&self.opts.ticket) {
             self.opts.ticket.clear();
-            self.opts.password.clear();
+            self.clear_client_password();
         }
+        let e = &mut self.ui.history.entries[i];
         e.saved = false;
         e.has_password = false;
         e.ticket = None;
@@ -338,6 +339,9 @@ impl Desktop {
             Err(_) => Err(()),
             Ok(value) => value,
         };
+        if job.action == Action::RollbackStore {
+            return;
+        }
         let Some(i) = self
             .ui
             .history
@@ -348,7 +352,9 @@ impl Desktop {
             return;
         };
         match (job.action, result) {
-            (Action::Connect, Ok(Some(cred))) if self.ui.page == Page::History => {
+            (Action::Connect | Action::RefreshWithTicket, Ok(Some(cred)))
+                if self.ui.page == Page::History =>
+            {
                 let e = &mut self.ui.history.entries[i];
                 e.ticket = Some(cred.ticket.clone());
                 e.password = cred.password.clone();
@@ -362,17 +368,32 @@ impl Desktop {
                 e.has_password = cred.password.is_some();
                 self.prefill_for_password(cred.ticket);
             }
-            (Action::Connect | Action::LoadForPassword, Ok(_)) => (),
-            (Action::Store, Ok(_)) => {
+            (Action::Connect | Action::LoadForPassword | Action::RefreshWithTicket, Ok(_)) => (),
+            (Action::Store, Ok(stored)) => {
+                let prev_saved = self.ui.history.entries[i].saved;
+                let prev_has_password = self.ui.history.entries[i].has_password;
                 self.ui.history.entries[i].saved = true;
+                if let Some(cred) = stored {
+                    self.ui.history.entries[i].has_password = cred.password.is_some();
+                }
                 if self.ui.history.save().is_err() {
-                    self.ui.notify(Msg::Partial);
+                    if !prev_saved {
+                        self.ui.history.entries[i].saved = false;
+                        self.ui.history.entries[i].has_password = prev_has_password;
+                        self.ui.job = Some(Job::start(job.id, Action::RollbackStore, None));
+                        ctx.request_repaint();
+                        self.ui.notify(Msg::StoreRolledBack);
+                    } else {
+                        self.ui.notify(Msg::Partial);
+                    }
                 } else if self.ui.page == Page::History && self.session.is_none() {
                     self.ui.notify(Msg::Saved);
                 }
             }
             (action, Ok(_)) => self.clear_recent(i, action),
-            (Action::Connect | Action::LoadForPassword, Err(_)) => self.ui.notify(Msg::ReadFailed),
+            (Action::Connect | Action::LoadForPassword | Action::RefreshWithTicket, Err(_)) => {
+                self.ui.notify(Msg::ReadFailed)
+            }
             (Action::Store, Err(_)) => self.ui.notify(Msg::StoreFailed),
             (_, Err(_)) => self.ui.notify(Msg::RemoveFailed),
         }
@@ -521,8 +542,26 @@ impl Desktop {
         {
             match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
                 Ok(raw) if self.ui.history.entries[i].matches(raw.trim()) => {
-                    let password = self.ui.history.entries[i].password.clone();
-                    self.recent_dial(raw.trim().to_owned(), password, ui.ctx());
+                    let trimmed = raw.trim().to_owned();
+                    let e = &self.ui.history.entries[i];
+                    if e.saved
+                        && e.has_password
+                        && e.password.is_none()
+                        && let Some(id) = e.device.clone()
+                    {
+                        self.ui.job = Some(Job::start(
+                            id,
+                            Action::RefreshWithTicket,
+                            Some(StoredCredential {
+                                ticket: trimmed,
+                                password: None,
+                            }),
+                        ));
+                        ui.ctx().request_repaint();
+                    } else {
+                        let password = e.password.clone();
+                        self.recent_dial(trimmed, password, ui.ctx());
+                    }
                 }
                 _ => self.ui.notify(Msg::Mismatch),
             }

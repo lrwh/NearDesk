@@ -9,7 +9,9 @@ impl Desktop {
         let compact = h < 455.;
         let sharing = self.session.is_some() && self.ui.host;
         let live = sharing && t.state == Status::Connected;
-        let pw_status = self.access_password.status();
+        let pw_status = self.host_password_status();
+        let pw_locked = self.host_password_locked(t);
+        let pw_blocked = self.host_password_block_reason(pw_locked);
         title(ui, 0., 16., lang.text(Msg::Share), 20., p.text);
         if switch(ui, rect(ui, 160., 4., 44., 24.), "share", sharing) {
             if sharing {
@@ -283,15 +285,44 @@ impl Desktop {
         );
         let pw_label = label(ui, 24., pw_y, lang.text(Msg::AccessPassword), 14., p.text);
         let sw_x = (24. + pw_label.width() + 10.).max(142.);
-        if switch(
-            ui,
-            rect(ui, sw_x, pw_y - 11., 44., 22.),
-            "home_pwd_toggle",
-            pw_status.enabled,
-        ) {
+        let sw_rect = rect(ui, sw_x, pw_y - 11., 44., 22.);
+        if let Some(reason) = pw_blocked {
+            fill(
+                ui,
+                sw_rect,
+                15.,
+                if pw_status.enabled {
+                    BLUE.gamma_multiply(0.42)
+                } else {
+                    Color32::from_rgb(203, 213, 225).gamma_multiply(0.45)
+                },
+            );
+            let knob_x = if pw_status.enabled {
+                sw_rect.left() + 32.
+            } else {
+                sw_rect.left() + 12.
+            };
+            ui.painter().circle_filled(
+                pos2(knob_x, sw_rect.center().y),
+                8.5,
+                WHITE.gamma_multiply(0.75),
+            );
+            ui.interact(
+                sw_rect,
+                ui.id().with("home_pwd_toggle_locked"),
+                Sense::hover(),
+            )
+            .on_hover_text(lang.text(reason));
+        } else if switch(ui, sw_rect, "home_pwd_toggle", pw_status.enabled) {
             self.toggle_host_password(true);
         }
-        let (pw_pill_text, pw_pill_fg, pw_pill_bg) = if pw_status.enabled {
+        let (pw_pill_text, pw_pill_fg, pw_pill_bg) = if pw_status.unavailable {
+            (
+                lang.text(Msg::PasswordUnavailable),
+                RED,
+                RED.gamma_multiply(0.12),
+            )
+        } else if pw_status.enabled {
             (lang.text(Msg::Enabled), p.ok, GREEN.gamma_multiply(0.12))
         } else if pw_status.has_password {
             (lang.text(Msg::AccessPasswordOff), p.sub, p.card)
@@ -300,34 +331,48 @@ impl Desktop {
         };
         pill(
             ui,
-            rect(ui, sw_x + 52., pw_y - 11., 66., 22.),
+            rect(ui, sw_x + 52., pw_y - 11., 76., 22.),
             pw_pill_text,
             pw_pill_fg,
             pw_pill_bg,
         );
         let manage_r = rect(ui, w - 112., pw_y - 13., 112., 26.);
-        let manage_hit = hit(ui, manage_r, "home_pwd_manage");
-        fill(
-            ui,
-            manage_r,
-            7.,
-            if manage_hit.hovered() { p.tint } else { p.card },
-        );
-        centered(
-            ui,
-            manage_r,
-            lang.text(if pw_status.has_password {
-                Msg::ManagePassword
-            } else {
-                Msg::SetPassword
-            }),
-            13.,
-            p.accent,
-        );
-        if manage_hit.clicked() {
-            self.ui.password_modal = true;
+        let manage_text = lang.text(if pw_status.has_password {
+            Msg::ManagePassword
+        } else {
+            Msg::SetPassword
+        });
+        if let Some(reason) = pw_blocked {
+            fill(ui, manage_r, 7., p.card);
+            centered(ui, manage_r, manage_text, 13., p.sub);
+            ui.interact(
+                manage_r,
+                ui.id().with("home_pwd_manage_locked"),
+                Sense::hover(),
+            )
+            .on_hover_text(lang.text(reason));
+        } else {
+            let manage_hit = hit(ui, manage_r, "home_pwd_manage");
+            fill(
+                ui,
+                manage_r,
+                7.,
+                if manage_hit.hovered() { p.tint } else { p.card },
+            );
+            centered(ui, manage_r, manage_text, 13., p.accent);
+            if manage_hit.clicked() {
+                if let Some(identity) = self.try_acquire_identity() {
+                    if identity.access_password.reload().is_err() {
+                        self.ui.notify(Msg::PasswordStorageError);
+                    } else {
+                        self.ui.password_modal = true;
+                    }
+                } else {
+                    self.ui.notify(Msg::PasswordAnotherInstance);
+                }
+            }
         }
-        if self.ui.password_modal && t.pending.is_none() {
+        if self.ui.password_modal && !pw_locked {
             Modal::new("access_password_modal".into())
                 .backdrop_color(Color32::from_black_alpha(105))
                 .frame(
@@ -339,7 +384,7 @@ impl Desktop {
                 )
                 .show(ui.ctx(), |ui| {
                     ui.set_min_size(vec2(456., 162.));
-                    self.host_password_controls(ui, p, 0., 456., false, true);
+                    self.host_password_controls(ui, p, 0., 456., true, pw_locked);
                 });
         }
 
@@ -383,6 +428,9 @@ impl Desktop {
                 .vertical_align(Align::Center)
                 .frame(Frame::NONE),
         );
+        if edit.changed() {
+            self.clear_client_password();
+        }
         outline(ui, r, 10., if edit.has_focus() { BLUE } else { p.edge });
         if tool(
             ui,
@@ -392,7 +440,10 @@ impl Desktop {
             p.accent,
         ) {
             match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-                Ok(text) => self.opts.ticket = text.trim().to_owned(),
+                Ok(text) => {
+                    self.opts.ticket = text.trim().to_owned();
+                    self.clear_client_password();
+                }
                 Err(_) => self.ui.notify(Msg::EmptyClipboard),
             }
         }
@@ -405,7 +456,8 @@ impl Desktop {
                 p.sub,
             )
         {
-            self.opts.ticket.clear()
+            self.opts.ticket.clear();
+            self.clear_client_password();
         }
 
         // Optional client access password input row.
@@ -422,6 +474,11 @@ impl Desktop {
                 .vertical_align(Align::Center)
                 .frame(Frame::NONE),
         );
+        if pwd_edit.changed() {
+            self.password_device = (!self.opts.password.is_empty())
+                .then(|| crate::history::device(self.opts.ticket.trim()))
+                .flatten();
+        }
         if std::mem::take(&mut self.ui.focus_client_password) {
             pwd_edit.request_focus();
         }
@@ -457,7 +514,7 @@ impl Desktop {
                 p.sub,
             )
         {
-            self.opts.password.clear();
+            self.clear_client_password();
         }
 
         let connect = rect(ui, w - 128., iy, 128., ih);

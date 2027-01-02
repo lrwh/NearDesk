@@ -266,8 +266,14 @@ impl eframe::App for Desktop {
         self.ui.updates.poll(&self.handle, ui.ctx());
         let t = self.frame_snapshot(ui.ctx());
         let connected = t.state == Status::Connected;
+        let password_locked = self.host_password_locked(&t);
         if t.pending.is_some() {
             self.ui.reveal = false;
+        }
+        if password_locked {
+            self.ui.password_modal = false;
+            self.ui.host_password_draft.clear();
+            self.ui.show_host_password = false;
         }
         if self.refreshing && t.ticket.is_some() {
             self.refreshing = false;
@@ -277,8 +283,13 @@ impl eframe::App for Desktop {
         if !self.ui.host && self.session.is_some() {
             if connected && !self.ui.recorded {
                 self.ui.recorded = true;
-                let pwd = (!self.opts.password.is_empty()).then_some(self.opts.password.as_str());
-                if self.ui.history.remember(&self.opts.ticket, pwd).is_err() {
+                let pwd = self.bound_client_password();
+                if self
+                    .ui
+                    .history
+                    .remember(&self.opts.ticket, pwd.as_deref())
+                    .is_err()
+                {
                     self.ui.notify(Msg::HistoryFailed)
                 } else if self.ui.history.entries.first().is_some_and(|e| {
                     e.ticket.is_some() && (e.saved || self.ui.updates.preferences.remember)
@@ -315,7 +326,7 @@ impl eframe::App for Desktop {
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     ui.set_min_height(if self.ui.advanced { 890. } else { 809. });
-                                    self.settings(ui, &p);
+                                    self.settings(ui, &t, &p);
                                 });
                         }
                         Page::History => self.history(ui, &p),
@@ -400,23 +411,23 @@ impl Desktop {
                 Msg::IdentityFailed
             } else if e == "expired ticket" {
                 self.opts.ticket.clear();
-                self.opts.password.clear();
+                self.clear_client_password();
                 Msg::Expired
             } else if e == "access denied" {
                 Msg::Denied
             } else if e == "wrong password" {
-                self.opts.password.clear();
+                self.clear_client_password();
                 self.ui.page = Page::Home;
                 self.ui.focus_client_password = true;
                 Msg::WrongPassword
             } else if e == "password disabled" {
-                self.opts.password.clear();
+                self.clear_client_password();
                 self.ui.page = Page::Home;
                 Msg::PasswordDisabled
             } else if e == "too many attempts" {
                 Msg::TooManyAttempts
             } else if e == "password unsupported" {
-                self.opts.password.clear();
+                self.clear_client_password();
                 self.ui.page = Page::Home;
                 Msg::PasswordUnsupported
             } else if e == "missing relay" {
@@ -444,6 +455,10 @@ impl Desktop {
         self.video = None;
         self.input = Default::default();
         self.ui.reveal = false;
+        self.ui.password_modal = false;
+        self.ui.host_password_draft.clear();
+        self.ui.show_host_password = false;
+        self.clear_client_password();
         if std::mem::take(&mut self.resume_host_after_client) {
             self.start(Mode::Host, ctx);
         }
@@ -458,9 +473,57 @@ impl Desktop {
             active.set_clipboard(self.ui.clipboard)
         }
     }
+    pub(super) fn host_password_locked(&self, t: &SessionTelemetry) -> bool {
+        self.ui.host
+            && self.session.is_some()
+            && (t.state == Status::Connected || t.pending.is_some())
+    }
+    fn host_password_locked_live(&self) -> bool {
+        self.ui.host
+            && self.session.as_ref().is_some_and(|s| {
+                let t = s.snapshot();
+                t.state == Status::Connected || t.pending.is_some()
+            })
+    }
+    pub(super) fn host_password_status(&self) -> access_password::AccessPasswordStatus {
+        self.identity.as_ref().map_or(
+            access_password::AccessPasswordStatus {
+                has_password: false,
+                enabled: false,
+                unavailable: true,
+            },
+            |id| id.access_password.status(),
+        )
+    }
+    pub(super) fn host_password_block_reason(&self, locked: bool) -> Option<Msg> {
+        if locked {
+            Some(Msg::PasswordLockedSharing)
+        } else if self.identity.is_none() {
+            Some(Msg::PasswordAnotherInstance)
+        } else if self
+            .identity
+            .as_ref()
+            .is_some_and(|id| id.access_password.status().unavailable)
+        {
+            Some(Msg::PasswordStorageError)
+        } else {
+            None
+        }
+    }
     pub(super) fn save_host_password(&mut self) {
+        if self.host_password_locked_live() {
+            self.ui.password_modal = false;
+            self.ui.host_password_draft.clear();
+            self.ui.show_host_password = false;
+            self.ui.notify(Msg::PasswordLockedSharing);
+            return;
+        }
+        let Some(identity) = self.try_acquire_identity() else {
+            self.ui.notify(Msg::PasswordAnotherInstance);
+            return;
+        };
         match access_password::validate_new_password(&self.ui.host_password_draft) {
-            Ok(()) => match self
+            Ok(()) => match identity
                 .access_password
                 .set_password(&self.ui.host_password_draft, true)
             {
@@ -475,7 +538,22 @@ impl Desktop {
         }
     }
     pub(super) fn toggle_host_password(&mut self, open_modal_if_unset: bool) {
-        let status = self.access_password.status();
+        if self.host_password_locked_live() {
+            self.ui.password_modal = false;
+            self.ui.host_password_draft.clear();
+            self.ui.show_host_password = false;
+            self.ui.notify(Msg::PasswordLockedSharing);
+            return;
+        }
+        let Some(identity) = self.try_acquire_identity() else {
+            self.ui.notify(Msg::PasswordAnotherInstance);
+            return;
+        };
+        if identity.access_password.reload().is_err() {
+            self.ui.notify(Msg::PasswordStorageError);
+            return;
+        }
+        let status = identity.access_password.status();
         if !status.has_password {
             if open_modal_if_unset {
                 self.ui.password_modal = true;
@@ -483,12 +561,27 @@ impl Desktop {
             self.ui.notify(Msg::PasswordSetFirst);
             return;
         }
-        if self.access_password.set_enabled(!status.enabled).is_err() {
+        if identity
+            .access_password
+            .set_enabled(!status.enabled)
+            .is_err()
+        {
             self.ui.notify(Msg::PasswordSaveFailed);
         }
     }
     pub(super) fn clear_host_password(&mut self) {
-        if self.access_password.clear_password().is_err() {
+        if self.host_password_locked_live() {
+            self.ui.password_modal = false;
+            self.ui.host_password_draft.clear();
+            self.ui.show_host_password = false;
+            self.ui.notify(Msg::PasswordLockedSharing);
+            return;
+        }
+        let Some(identity) = self.try_acquire_identity() else {
+            self.ui.notify(Msg::PasswordAnotherInstance);
+            return;
+        };
+        if identity.access_password.clear_password().is_err() {
             self.ui.notify(Msg::PasswordSaveFailed);
         } else {
             self.ui.host_password_draft.clear();
@@ -502,11 +595,15 @@ impl Desktop {
         p: &Palette,
         y: f32,
         w: f32,
-        card_bg: bool,
-        show_close: bool,
+        modal: bool,
+        locked: bool,
     ) {
+        let card_bg = !modal;
+        let show_close = modal;
         let lang = self.ui.language;
-        let status = self.access_password.status();
+        let status = self.host_password_status();
+        let blocked = self.host_password_block_reason(locked);
+        let editable = blocked.is_none();
         if card_bg {
             fill(ui, rect(ui, 0., y, w, 166.), 12., p.card);
         }
@@ -521,7 +618,13 @@ impl Desktop {
             p.text,
         );
         let neutral_pill_bg = if card_bg { p.bg } else { p.card };
-        let (pill_text, pill_fg, pill_bg) = if status.enabled {
+        let (pill_text, pill_fg, pill_bg) = if status.unavailable {
+            (
+                lang.text(Msg::PasswordUnavailable),
+                RED,
+                RED.gamma_multiply(0.12),
+            )
+        } else if status.enabled {
             (lang.text(Msg::Enabled), p.ok, GREEN.gamma_multiply(0.12))
         } else if status.has_password {
             (lang.text(Msg::AccessPasswordOff), p.sub, neutral_pill_bg)
@@ -535,17 +638,41 @@ impl Desktop {
             pill_fg,
             pill_bg,
         );
-        if switch(
-            ui,
-            rect(ui, w - pad - 44., y + 8., 44., 24.),
-            if card_bg {
-                "pwd_enable_settings"
+        let sw_rect = rect(ui, w - pad - 44., y + 8., 44., 24.);
+        if editable {
+            if switch(
+                ui,
+                sw_rect,
+                if card_bg {
+                    "pwd_enable_settings"
+                } else {
+                    "pwd_enable_modal"
+                },
+                status.enabled,
+            ) {
+                self.toggle_host_password(false);
+            }
+        } else {
+            fill(
+                ui,
+                sw_rect,
+                15.,
+                if status.enabled {
+                    BLUE.gamma_multiply(0.42)
+                } else {
+                    Color32::from_rgb(203, 213, 225).gamma_multiply(0.45)
+                },
+            );
+            let knob_x = if status.enabled {
+                sw_rect.left() + 32.
             } else {
-                "pwd_enable_modal"
-            },
-            status.enabled,
-        ) {
-            self.toggle_host_password(false);
+                sw_rect.left() + 12.
+            };
+            ui.painter().circle_filled(
+                pos2(knob_x, sw_rect.center().y),
+                9.,
+                WHITE.gamma_multiply(0.75),
+            );
         }
 
         let input_y = y + 44.;
@@ -555,7 +682,11 @@ impl Desktop {
         let input_w = (inner_w - gen_w - copy_w - gap * 2.).max(180.);
         let r = rect(ui, pad, input_y, input_w, 38.);
         fill(ui, r, 9., p.bg);
-        let edit = ui.put(
+        let mut input_child = ui.new_child(UiBuilder::new().max_rect(r));
+        if !editable {
+            input_child.disable();
+        }
+        let edit = input_child.put(
             r.shrink2(vec2(10., 3.)).with_max_x(r.right() - 66.),
             TextEdit::singleline(&mut self.ui.host_password_draft)
                 .password(!self.ui.show_host_password)
@@ -565,104 +696,135 @@ impl Desktop {
                 .vertical_align(Align::Center)
                 .frame(Frame::NONE),
         );
-        outline(ui, r, 9., if edit.has_focus() { BLUE } else { p.edge });
-        if tool(
+        outline(
             ui,
-            rect(ui, pad + input_w - 34., input_y + 3., 30., 32.),
-            lang.text(if self.ui.show_host_password {
-                Msg::HidePassword
+            r,
+            9.,
+            if editable && edit.has_focus() {
+                BLUE
             } else {
-                Msg::ShowPassword
-            }),
-            if self.ui.show_host_password {
-                Icon::Hide
-            } else {
-                Icon::Eye
+                p.edge
             },
-            p.sub,
-        ) {
-            self.ui.show_host_password = !self.ui.show_host_password;
-        }
-        if !self.ui.host_password_draft.is_empty()
-            && tool(
+        );
+        if editable {
+            if tool(
                 ui,
-                rect(ui, pad + input_w - 64., input_y + 3., 30., 32.),
-                lang.text(Msg::Clear),
-                Icon::Clear,
+                rect(ui, pad + input_w - 34., input_y + 3., 30., 32.),
+                lang.text(if self.ui.show_host_password {
+                    Msg::HidePassword
+                } else {
+                    Msg::ShowPassword
+                }),
+                if self.ui.show_host_password {
+                    Icon::Hide
+                } else {
+                    Icon::Eye
+                },
                 p.sub,
-            )
-        {
-            self.ui.host_password_draft.clear();
+            ) {
+                self.ui.show_host_password = !self.ui.show_host_password;
+            }
+            if !self.ui.host_password_draft.is_empty()
+                && tool(
+                    ui,
+                    rect(ui, pad + input_w - 64., input_y + 3., 30., 32.),
+                    lang.text(Msg::Clear),
+                    Icon::Clear,
+                    p.sub,
+                )
+            {
+                self.ui.host_password_draft.clear();
+            }
         }
         let gen_r = rect(ui, pad + input_w + gap, input_y, gen_w, 38.);
-        let gen_hit = hit(ui, gen_r, "gen_pwd");
-        fill(ui, gen_r, 9., if gen_hit.hovered() { p.tint } else { p.bg });
-        outline(ui, gen_r, 9., p.edge);
-        centered(ui, gen_r, lang.text(Msg::GeneratePassword), 13., p.accent);
-        if gen_hit.clicked() {
-            self.ui.host_password_draft = access_password::generate_password();
-            self.ui.show_host_password = true;
+        if editable {
+            let gen_hit = hit(ui, gen_r, "gen_pwd");
+            fill(ui, gen_r, 9., if gen_hit.hovered() { p.tint } else { p.bg });
+            outline(ui, gen_r, 9., p.edge);
+            centered(ui, gen_r, lang.text(Msg::GeneratePassword), 13., p.accent);
+            if gen_hit.clicked() {
+                self.ui.host_password_draft = access_password::generate_password();
+                self.ui.show_host_password = true;
+            }
+        } else {
+            fill(ui, gen_r, 9., p.bg);
+            outline(ui, gen_r, 9., p.line);
+            centered(ui, gen_r, lang.text(Msg::GeneratePassword), 13., p.sub);
         }
 
         let copy_r = rect(ui, pad + input_w + gap + gen_w + gap, input_y, copy_w, 38.);
-        let has_draft = !self.ui.host_password_draft.is_empty();
-        let copy_hit = hit(ui, copy_r, "copy_pwd");
-        fill(
-            ui,
-            copy_r,
-            9.,
-            if has_draft && copy_hit.hovered() {
-                p.tint
-            } else {
-                p.bg
-            },
-        );
-        outline(ui, copy_r, 9., p.edge);
-        centered(
-            ui,
-            copy_r,
-            lang.text(Msg::CopyPassword),
-            13.,
-            if has_draft { p.accent } else { p.sub },
-        );
-        if has_draft && copy_hit.clicked() {
-            if let Ok(mut cb) = arboard::Clipboard::new()
-                && cb.set_text(self.ui.host_password_draft.clone()).is_ok()
-            {
-                self.ui.system_clipboard = Some(cb);
-                self.ui.notify(Msg::PasswordCopied);
-            } else {
-                self.ui.notify(Msg::WriteFailed);
-            }
-        }
-
-        let btn_y = y + 92.;
-        if button(
-            ui,
-            rect(ui, pad, btn_y, 96., 32.),
-            lang.text(Msg::SavePassword),
-            BLUE,
-        ) || (edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)))
-        {
-            self.save_host_password();
-        }
-        if status.has_password {
-            let clr = rect(ui, pad + 106., btn_y, 90., 32.);
-            let clr_hit = hit(ui, clr, "clear_host_pwd");
+        let has_draft = editable && !self.ui.host_password_draft.is_empty();
+        if editable {
+            let copy_hit = hit(ui, copy_r, "copy_pwd");
             fill(
                 ui,
-                clr,
+                copy_r,
                 9.,
-                if clr_hit.hovered() {
-                    RED.gamma_multiply(0.12)
+                if has_draft && copy_hit.hovered() {
+                    p.tint
                 } else {
                     p.bg
                 },
             );
-            outline(ui, clr, 9., RED.gamma_multiply(0.45));
-            centered(ui, clr, lang.text(Msg::ClearPassword), 13., RED);
-            if clr_hit.clicked() {
-                self.clear_host_password();
+            outline(ui, copy_r, 9., p.edge);
+            centered(
+                ui,
+                copy_r,
+                lang.text(Msg::CopyPassword),
+                13.,
+                if has_draft { p.accent } else { p.sub },
+            );
+            if has_draft && copy_hit.clicked() {
+                if let Ok(mut cb) = arboard::Clipboard::new()
+                    && cb.set_text(self.ui.host_password_draft.clone()).is_ok()
+                {
+                    self.ui.system_clipboard = Some(cb);
+                    self.ui.notify(Msg::PasswordCopied);
+                } else {
+                    self.ui.notify(Msg::WriteFailed);
+                }
+            }
+        } else {
+            fill(ui, copy_r, 9., p.bg);
+            outline(ui, copy_r, 9., p.line);
+            centered(ui, copy_r, lang.text(Msg::CopyPassword), 13., p.sub);
+        }
+
+        let btn_y = y + 92.;
+        let save_r = rect(ui, pad, btn_y, 96., 32.);
+        if editable {
+            if button(ui, save_r, lang.text(Msg::SavePassword), BLUE)
+                || (edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)))
+            {
+                self.save_host_password();
+            }
+        } else {
+            fill(ui, save_r, 9., BLUE.gamma_multiply(0.42));
+            centered(ui, save_r, lang.text(Msg::SavePassword), 15., WHITE);
+        }
+        if status.has_password {
+            let clr = rect(ui, pad + 106., btn_y, 90., 32.);
+            if editable {
+                let clr_hit = hit(ui, clr, "clear_host_pwd");
+                fill(
+                    ui,
+                    clr,
+                    9.,
+                    if clr_hit.hovered() {
+                        RED.gamma_multiply(0.12)
+                    } else {
+                        p.bg
+                    },
+                );
+                outline(ui, clr, 9., RED.gamma_multiply(0.45));
+                centered(ui, clr, lang.text(Msg::ClearPassword), 13., RED);
+                if clr_hit.clicked() {
+                    self.clear_host_password();
+                }
+            } else {
+                fill(ui, clr, 9., p.bg);
+                outline(ui, clr, 9., p.line);
+                centered(ui, clr, lang.text(Msg::ClearPassword), 13., p.sub);
             }
         }
         if show_close {
@@ -682,14 +844,11 @@ impl Desktop {
                 self.ui.show_host_password = false;
             }
         }
-        label(
-            ui,
-            pad,
-            y + 144.,
-            lang.text(Msg::PasswordHashNote),
-            12.,
-            p.sub,
-        );
+        let (note_msg, note_color) = match blocked {
+            Some(reason) => (reason, RED),
+            None => (Msg::PasswordHashNote, p.sub),
+        };
+        label(ui, pad, y + 144., lang.text(note_msg), 12., note_color);
     }
     fn host_bar(&mut self, ui: &Ui, t: &SessionTelemetry, p: &Palette) {
         let lang = self.ui.language;
@@ -1122,11 +1281,10 @@ mod standby_tests {
         let ctx = Context::default();
         let mut app = desktop();
         let mut peer = desktop();
-        peer.access_password = access_password::AccessPasswordStore::in_memory_with_params(
-            10_000,
-            Duration::from_secs(60),
-        );
-        peer.access_password
+        peer.identity
+            .as_ref()
+            .unwrap()
+            .access_password
             .set_password("Direct#77", true)
             .unwrap();
         peer.start(Mode::Host, &ctx);
@@ -1161,6 +1319,8 @@ mod standby_tests {
         wait(&app, |t| t.state == Status::Connected && t.control).await;
         assert!(snapshot(&peer).pending.is_none());
         app.stop(&ctx);
+        // Blocking #1: stop() unconditionally clears client password.
+        assert!(app.opts.password.is_empty() && app.password_device.is_none());
         wait(&peer, |t| t.state == Status::HostingWaiting).await;
 
         // Edit password action prefills ticket on Home and focuses password input.
@@ -1188,10 +1348,13 @@ mod standby_tests {
         assert_eq!(app.ui.message.unwrap().0, Msg::PasswordPrefilled);
 
         // Wrong password returns to Home with ticket preserved and password cleared.
-        peer.access_password
+        peer.identity
+            .as_ref()
+            .unwrap()
+            .access_password
             .set_password("Changed#88", true)
             .unwrap();
-        app.opts.password = "Direct#77".into();
+        app.bind_client_password(&raw, Some("Direct#77".into()));
         app.ui.page = Page::History;
         app.start(Mode::Client, &ctx);
         let err = wait(&app, |t| matches!(t.state, Status::Error(_))).await;
@@ -1204,14 +1367,198 @@ mod standby_tests {
         peer.stop(&ctx);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn password_never_leaks_across_devices() {
+        let ctx = Context::default();
+        let mut app = desktop();
+        let mut host_a = desktop();
+        let mut host_b = desktop();
+        host_a
+            .identity
+            .as_ref()
+            .unwrap()
+            .access_password
+            .set_password("HostAPass!1", true)
+            .unwrap();
+        host_b
+            .identity
+            .as_ref()
+            .unwrap()
+            .access_password
+            .set_password("HostBPass!2", true)
+            .unwrap();
+        host_a.start(Mode::Host, &ctx);
+        host_b.start(Mode::Host, &ctx);
+        let ticket_a = waiting(&host_a).await;
+        let ticket_b = waiting(&host_b).await;
+
+        // 1. Connect to Host A from History with saved password, then disconnect.
+        let _ = app.ui.history.remember(&ticket_a, Some("HostAPass!1"));
+        app.history_action(0, Action::Connect, &ctx);
+        wait(&app, |t| t.state == Status::Connected && t.control).await;
+        assert!(snapshot(&host_a).pending.is_none());
+        app.stop(&ctx);
+        assert!(app.opts.password.is_empty() && app.password_device.is_none());
+
+        // 2. Dial Host B: must send passwordless HandshakeReq (triggering Host B consent popup),
+        // never Host A's password.
+        app.opts.ticket = ticket_b.clone();
+        app.start(Mode::Client, &ctx);
+        wait(&host_b, |t| t.pending.is_some()).await;
+        app.stop(&ctx);
+        wait(&host_b, |t| t.state == Status::HostingWaiting).await;
+
+        // 3. Even if password was bound to Host A before switching ticket to Host B,
+        // start() strips the mismatched password and dials Host B passwordless.
+        app.bind_client_password(&ticket_a, Some("HostAPass!1".into()));
+        app.opts.ticket = ticket_b;
+        app.start(Mode::Client, &ctx);
+        assert!(app.opts.password.is_empty() && app.password_device.is_none());
+        wait(&host_b, |t| t.pending.is_some()).await;
+        app.stop(&ctx);
+        host_a.stop(&ctx);
+        host_b.stop(&ctx);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn host_password_mutations_blocked_while_sharing_or_pending() {
+        let ctx = Context::default();
+        let mut host = desktop();
+        let mut client = desktop();
+        let store = host.identity.as_ref().unwrap().access_password.clone();
+        store.set_password("HostInit!1", true).unwrap();
+        host.start(Mode::Host, &ctx);
+        let ticket = waiting(&host).await;
+
+        // Active connected session blocks all password edits and clears draft/modal.
+        client.opts.ticket = ticket.clone();
+        client.bind_client_password(&ticket, Some("HostInit!1".into()));
+        client.start(Mode::Client, &ctx);
+        wait(&host, |t| t.state == Status::Connected && t.control).await;
+        let t = snapshot(&host);
+        assert!(host.host_password_locked(&t));
+        host.ui.password_modal = true;
+        host.ui.host_password_draft = "Attacker!9".into();
+        host.save_host_password();
+        assert_eq!(host.ui.message.unwrap().0, Msg::PasswordLockedSharing);
+        assert!(!host.ui.password_modal && host.ui.host_password_draft.is_empty());
+        assert_eq!(
+            store.verify("Attacker!9"),
+            access_password::VerifyOutcome::WrongPassword
+        );
+        assert_eq!(
+            store.verify("HostInit!1"),
+            access_password::VerifyOutcome::Accepted
+        );
+        host.toggle_host_password(false);
+        assert!(store.status().enabled);
+        host.clear_host_password();
+        assert!(store.status().has_password && store.status().enabled);
+        client.stop(&ctx);
+        wait(&host, |t| t.state == Status::HostingWaiting).await;
+
+        // Pending manual approval request also blocks password edits and clears draft/modal.
+        client.opts.ticket = ticket;
+        client.clear_client_password();
+        client.start(Mode::Client, &ctx);
+        wait(&host, |t| t.pending.is_some()).await;
+        let t = snapshot(&host);
+        assert!(host.host_password_locked(&t));
+        host.ui.password_modal = true;
+        host.ui.host_password_draft = "Pending!99".into();
+        host.save_host_password();
+        assert_eq!(host.ui.message.unwrap().0, Msg::PasswordLockedSharing);
+        assert!(!host.ui.password_modal && host.ui.host_password_draft.is_empty());
+        assert!(store.status().has_password && store.status().enabled);
+        client.stop(&ctx);
+        host.stop(&ctx);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn refresh_ticket_keeps_vault_password_and_failed_history_save_rolls_back_store() {
+        let ctx = Context::default();
+        let mut app = desktop();
+        let mut peer = desktop();
+        peer.identity
+            .as_ref()
+            .unwrap()
+            .access_password
+            .set_password("KeepPwd!9", true)
+            .unwrap();
+        peer.start(Mode::Host, &ctx);
+        let old_ticket = waiting(&peer).await;
+        let _ = app.ui.history.remember(&old_ticket, Some("KeepPwd!9"));
+        app.ui.page = Page::History;
+        let device_id = app.ui.history.entries[0].device.clone().unwrap();
+
+        // Major #5: new vault Store followed by history.save() failure (path=None) rolls back.
+        app.ui.history.entries[0].saved = false;
+        let (tx, result) = std::sync::mpsc::channel();
+        assert!(
+            tx.send(Ok(Some(StoredCredential {
+                ticket: old_ticket.clone(),
+                password: Some("KeepPwd!9".into()),
+            })))
+            .is_ok()
+        );
+        app.ui.job = Some(Job {
+            id: device_id.clone(),
+            action: Action::Store,
+            result,
+        });
+        let _ = app.frame_snapshot(&ctx);
+        assert!(!app.ui.history.entries[0].saved);
+        assert_eq!(app.ui.message.unwrap().0, Msg::StoreRolledBack);
+        assert!(
+            app.ui
+                .job
+                .as_ref()
+                .is_some_and(|j| j.action == Action::RollbackStore)
+        );
+        app.ui.job = None;
+
+        // Major #4: restarted entry refreshing with a new ticket preserves saved vault password.
+        peer.stop(&ctx);
+        peer.identity.as_ref().unwrap().refresh().unwrap();
+        peer.start(Mode::Host, &ctx);
+        let new_ticket = waiting(&peer).await;
+        assert_ne!(old_ticket, new_ticket);
+
+        let e = &mut app.ui.history.entries[0];
+        e.saved = true;
+        e.has_password = true;
+        e.ticket = None;
+        e.password = None;
+        let (tx, result) = std::sync::mpsc::channel();
+        assert!(
+            tx.send(Ok(Some(StoredCredential {
+                ticket: new_ticket,
+                password: Some("KeepPwd!9".into()),
+            })))
+            .is_ok()
+        );
+        app.ui.job = Some(Job {
+            id: device_id,
+            action: Action::RefreshWithTicket,
+            result,
+        });
+        let snap = app.frame_snapshot(&ctx);
+        app.handle_end(&ctx, &snap);
+        wait(&app, |t| t.state == Status::Connected && t.control).await;
+        assert!(snapshot(&peer).pending.is_none());
+        app.stop(&ctx);
+        peer.stop(&ctx);
+    }
+
     #[tokio::test]
     async fn layout_fits_without_clipping_or_overlap() {
         let mut app = desktop();
-        app.access_password = access_password::AccessPasswordStore::in_memory_with_params(
-            10_000,
-            Duration::from_secs(60),
-        );
-        app.access_password.set_password("Layout#99", true).unwrap();
+        app.identity
+            .as_ref()
+            .unwrap()
+            .access_password
+            .set_password("Layout#99", true)
+            .unwrap();
         let raw = neardesk_protocol::ConnectionTicket::new(
             *iroh::SecretKey::generate().public().as_bytes(),
             vec![],
@@ -1261,16 +1608,19 @@ mod standby_tests {
                     app.ui.language = language;
                     let p = Palette::new(dark);
 
-                    // Check Home (idle and connected with host bar), History, and Password Modal.
+                    // Check Home (idle and connected with host bar), History, Password Modal,
+                    // and Settings (both editable and locked while sharing).
                     for (case_name, connected, page, modal) in [
                         ("home-idle", false, Page::Home, false),
                         ("home-connected", true, Page::Home, false),
                         ("home-modal", false, Page::Home, true),
                         ("history", false, Page::History, false),
                         ("settings", false, Page::Settings, false),
+                        ("settings-locked", true, Page::Settings, false),
                     ] {
                         app.ui.page = page;
                         app.ui.password_modal = modal;
+                        app.ui.host = connected;
                         let mut t = SessionTelemetry::default();
                         t.ticket = Some(raw.clone());
                         t.local_id = "012345abcdef".into();
@@ -1309,7 +1659,7 @@ mod standby_tests {
                                                     .auto_shrink([false, true])
                                                     .show(ui, |ui| {
                                                         ui.set_min_height(809.);
-                                                        app.settings(ui, &p);
+                                                        app.settings(ui, &t, &p);
                                                     });
                                             }
                                         }

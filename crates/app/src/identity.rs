@@ -1,4 +1,5 @@
 //! The lock is on a stable sibling, never on the inode replaced by persist().
+use crate::access_password::AccessPasswordStore;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +37,7 @@ pub struct Identity {
     // Held through endpoint.close(), including when a toggle races a bind.
     pub listener: Arc<tokio::sync::Mutex<()>>,
     pub fingerprint: String,
+    pub access_password: Arc<AccessPasswordStore>,
 }
 
 impl Identity {
@@ -117,11 +119,16 @@ impl Identity {
             .chars()
             .take(12)
             .collect();
+        let access_password_path = storage
+            .as_ref()
+            .map(|(path, _)| path.with_file_name("access_password.json"));
+        let access_password = AccessPasswordStore::open_locked(access_password_path);
         let id = Arc::new(Self {
             record: Mutex::new(record),
             storage,
             listener: Default::default(),
             fingerprint,
+            access_password,
         });
         if create {
             id.save(&id.record.lock(), replace)?;
@@ -241,6 +248,46 @@ mod tests {
         assert!(id.credentials().2 == old);
         drop(id);
         assert!(open().is_err() && path.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn dual_instance_handover_reloads_latest_access_password() -> io::Result<()> {
+        use crate::access_password::VerifyOutcome;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("host_identity.json");
+        let open = || Identity::open(Some(path.clone()));
+
+        let first = open()?;
+        // Second instance cannot acquire the exclusive lock while first is alive.
+        assert!(open().is_err());
+        first.access_password.set_password("First#11", true)?;
+        assert_eq!(
+            first.access_password.verify("First#11"),
+            VerifyOutcome::Accepted
+        );
+        // Instance 1 rotates password then exits.
+        first.access_password.set_password("Second#22", true)?;
+        drop(first);
+
+        // Instance 2 takes over the exclusive lock and sees the rotated password immediately.
+        let second = open()?;
+        assert_eq!(
+            second.access_password.verify("First#11"),
+            VerifyOutcome::WrongPassword
+        );
+        assert_eq!(
+            second.access_password.verify("Second#22"),
+            VerifyOutcome::Accepted
+        );
+        // Disabling on Instance 2 persists across next takeover too.
+        second.access_password.set_enabled(false)?;
+        drop(second);
+        let third = open()?;
+        assert_eq!(
+            third.access_password.verify("Second#22"),
+            VerifyOutcome::Disabled
+        );
         Ok(())
     }
 }

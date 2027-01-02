@@ -2,7 +2,7 @@ use neardesk_protocol::ConnectionTicket;
 use serde::{Deserialize, Serialize};
 use std::{env, fs, io, path::PathBuf};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub alias: String,
     pub fingerprint: String,
@@ -98,7 +98,9 @@ impl Entry {
 pub enum Action {
     Connect,
     LoadForPassword,
+    RefreshWithTicket,
     Store,
+    RollbackStore,
     Forget,
     Remove,
 }
@@ -147,17 +149,35 @@ fn operate(
             }
             return Ok(Some(decoded));
         }
-        Action::Store => {
-            let cred = cred
+        Action::RefreshWithTicket => {
+            let fresh = cred
                 .filter(|c| device(&c.ticket).as_deref() == Some(id))
                 .ok_or(NoEntry)?;
+            let secret = entry.get_password()?;
+            let existing = decode_vault_payload(secret).ok_or(NoEntry)?;
+            if device(&existing.ticket).as_deref() != Some(id) {
+                return Err(NoEntry);
+            }
+            return Ok(Some(StoredCredential {
+                ticket: fresh.ticket,
+                password: existing.password,
+            }));
+        }
+        Action::Store => {
+            let mut cred = cred
+                .filter(|c| device(&c.ticket).as_deref() == Some(id))
+                .ok_or(NoEntry)?;
+            cred.password = normalize_password(cred.password);
             let encoded = encode_vault_payload(&cred).map_err(|_| NoEntry)?;
             entry.set_password(&encoded)?;
+            return Ok(Some(cred));
         }
-        Action::Forget | Action::Remove => match entry.delete_credential() {
-            Ok(()) | Err(NoEntry) => (),
-            Err(e) => return Err(e),
-        },
+        Action::RollbackStore | Action::Forget | Action::Remove => {
+            match entry.delete_credential() {
+                Ok(()) | Err(NoEntry) => (),
+                Err(e) => return Err(e),
+            }
+        }
     }
     Ok(None)
 }
@@ -198,6 +218,7 @@ impl History {
     }
     pub fn remember(&mut self, raw: &str, password: Option<&str>) -> io::Result<()> {
         let Some(id) = device(raw) else { return Ok(()) };
+        let snapshot = self.path.is_some().then(|| self.entries.clone());
         let fingerprint: String = id.chars().take(12).collect();
         let existing = self
             .entries
@@ -236,7 +257,13 @@ impl History {
         {
             self.entries.remove(i);
         }
-        self.save()
+        let result = self.save();
+        if result.is_err()
+            && let Some(prev) = snapshot
+        {
+            self.entries = prev;
+        }
+        result
     }
     pub fn save(&mut self) -> io::Result<()> {
         for e in &mut self.entries {
@@ -252,6 +279,7 @@ impl History {
         fs::create_dir_all(path.parent().unwrap())?;
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
         serde_json::to_writer(&mut tmp, &self.entries)?;
+        tmp.as_file().sync_all()?;
         tmp.persist(path)?;
         Ok(())
     }
@@ -371,4 +399,105 @@ fn vault_is_bound_to_the_entire_identity_and_forget_is_idempotent() {
     operate(&entry, &id, Action::Forget, None).unwrap();
     assert!(operate(&entry, &id, Action::Connect, None).is_err());
     operate(&entry, &id, Action::Remove, None).unwrap();
+}
+
+#[test]
+fn refresh_with_ticket_preserves_vault_password_and_rollback_deletes_entry() {
+    let entry =
+        keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+    let key = iroh::SecretKey::generate().public();
+    let old_ticket = ConnectionTicket::new(*key.as_bytes(), vec![], vec![], rand::random())
+        .encode_string()
+        .unwrap();
+    let new_ticket = ConnectionTicket::new(*key.as_bytes(), vec![], vec![], rand::random())
+        .encode_string()
+        .unwrap();
+    let other_ticket = ConnectionTicket::new(
+        *iroh::SecretKey::generate().public().as_bytes(),
+        vec![],
+        vec![],
+        rand::random(),
+    )
+    .encode_string()
+    .unwrap();
+    let id = device(&old_ticket).unwrap();
+
+    let stored = StoredCredential {
+        ticket: old_ticket,
+        password: Some("KeepMe!88".into()),
+    };
+    assert_eq!(
+        operate(&entry, &id, Action::Store, Some(stored)).unwrap(),
+        Some(StoredCredential {
+            ticket: operate(&entry, &id, Action::Connect, None)
+                .unwrap()
+                .unwrap()
+                .ticket,
+            password: Some("KeepMe!88".into()),
+        })
+    );
+
+    // Mismatched device ticket is rejected.
+    assert!(
+        operate(
+            &entry,
+            &id,
+            Action::RefreshWithTicket,
+            Some(StoredCredential {
+                ticket: other_ticket,
+                password: None,
+            })
+        )
+        .is_err()
+    );
+
+    // Matching new ticket preserves the saved password from the vault.
+    let refreshed = operate(
+        &entry,
+        &id,
+        Action::RefreshWithTicket,
+        Some(StoredCredential {
+            ticket: new_ticket.clone(),
+            password: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        refreshed,
+        Some(StoredCredential {
+            ticket: new_ticket,
+            password: Some("KeepMe!88".into()),
+        })
+    );
+
+    // RollbackStore deletes the newly created vault entry cleanly.
+    operate(&entry, &id, Action::RollbackStore, None).unwrap();
+    assert!(operate(&entry, &id, Action::Connect, None).is_err());
+}
+
+#[test]
+fn remember_rolls_back_metadata_when_disk_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let mut h = History::load(Some(path.clone()));
+    let key = iroh::SecretKey::generate().public();
+    let first = ConnectionTicket::new(*key.as_bytes(), vec![], vec![], rand::random())
+        .encode_string()
+        .unwrap();
+    let second = ConnectionTicket::new(*key.as_bytes(), vec![], vec![], rand::random())
+        .encode_string()
+        .unwrap();
+    h.remember(&first, Some("SavedPass!1")).unwrap();
+    h.entries[0].saved = true;
+    h.save().unwrap();
+
+    // Replace history.json with a directory to force persist() failure.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(h.remember(&second, None).is_err());
+    // In-memory metadata must remain consistent with disk & vault (saved=true, has_password=true).
+    assert_eq!(h.entries.len(), 1);
+    assert!(h.entries[0].saved);
+    assert!(h.entries[0].has_password);
+    assert_eq!(h.entries[0].password.as_deref(), Some("SavedPass!1"));
 }

@@ -706,10 +706,35 @@ async fn run_host_peer_loop(
             t.changed.clone()
         };
         let store = opts.access_password.clone();
-        let outcome = tokio::select! {
-            _=shutdown_rx.changed()=>return Ok(()),
-            _=conn.closed()=>return Ok(()),
-            result=tokio::task::spawn_blocking(move || store.verify(&password))=>result?,
+        let outcome = if let Some(fast) = store.precheck(&password) {
+            fast
+        } else {
+            let permit = tokio::select! {
+                _ = shutdown_rx.changed() => return Ok(()),
+                _ = conn.closed() => return Ok(()),
+                res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    store.verify_permits.clone().acquire_owned(),
+                ) => match res {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        reject_handshake(&mut ctrl_tx, "too many attempts").await;
+                        anyhow::bail!("password verification saturated");
+                    }
+                }
+            };
+            if *shutdown_rx.borrow() || conn.close_reason().is_some() {
+                drop(permit);
+                return Ok(());
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => return Ok(()),
+                _ = conn.closed() => return Ok(()),
+                result = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    store.verify(&password)
+                }) => result?,
+            }
         };
         match outcome {
             VerifyOutcome::Accepted => (changed, true),
@@ -3131,7 +3156,30 @@ mod tests {
         drop(locked);
         until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
 
-        // 4. Refresh & revoke invalidates old ticket even with valid password.
+        // 4. Bounded PBKDF2 permits: disconnecting while permits are saturated does not
+        // queue or leak permits, and subsequent valid logins succeed once permits return.
+        store.set_password("RightPass!7", true)?;
+        let p1 = store.verify_permits.clone().acquire_owned().await?;
+        let p2 = store.verify_permits.clone().acquire_owned().await?;
+        assert_eq!(store.verify_permits.available_permits(), 0);
+        let dropped = dial_with_password(ticket.clone(), Some("RightPass!7".into()), false);
+        until(|| dropped.snapshot().state == ConnectionState::VerifyingPassword).await;
+        dropped.disconnect();
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+        drop((p1, p2));
+        assert_eq!(
+            store.verify_permits.available_permits(),
+            crate::access_password::MAX_CONCURRENT_PBKDF2
+        );
+        let ok_client = dial_with_password(ticket.clone(), Some("RightPass!7".into()), false);
+        until(|| {
+            ok_client.snapshot().state == ConnectionState::Connected && ok_client.snapshot().control
+        })
+        .await;
+        ok_client.disconnect();
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 5. Refresh & revoke invalidates old ticket even with valid password.
         store.set_password("RightPass!7", true)?;
         host.disconnect();
         identity.refresh()?;
