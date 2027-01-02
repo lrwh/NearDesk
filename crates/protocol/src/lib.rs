@@ -7,7 +7,10 @@ pub mod handshake;
 pub mod ticket;
 pub mod video;
 
-pub use control::{ControlMessage, InputEvent, KeyframeReason, MouseButton, PhysicalKey};
+pub use control::{
+    ControlMessage, InputEvent, KeyframeReason, MAX_ACCESS_PASSWORD_BYTES, MouseButton,
+    PhysicalKey, is_valid_wire_access_password,
+};
 pub use framing::{
     decode_control_message, decode_video_frame, encode_control_message, encode_video_frame,
 };

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::access_password::{AccessPasswordStore, VerifyOutcome};
 use crate::flow::{Abr, Activity};
 use crate::identity::Identity;
 use neardesk_capture::create_capturer;
@@ -10,7 +11,8 @@ use neardesk_codec::{EncoderConfig, hw::Registry};
 use neardesk_input::{DisplayGeometry, NativeInjector, SafeInputInjector};
 use neardesk_protocol::{
     CodecKind, ConnectionTicket, ControlMessage, HandshakeRequest, HandshakeResponse, InputEvent,
-    KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader, negotiate_session,
+    KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader, is_valid_wire_access_password,
+    negotiate_session,
 };
 use neardesk_transport::{ConnectionPathKind, RelaySelection, TransportConfig, TransportEndpoint};
 use parking_lot::{Condvar, Mutex};
@@ -25,6 +27,7 @@ pub enum ConnectionState {
     HostingWaiting,
     Connecting,
     SendingRequest,
+    VerifyingPassword,
     AwaitingApproval,
     Connected,
     Error(String),
@@ -37,6 +40,7 @@ impl std::fmt::Display for ConnectionState {
             Self::HostingWaiting => write!(f, "Waiting for peer"),
             Self::Connecting => write!(f, "Connecting..."),
             Self::SendingRequest => write!(f, "Sending request"),
+            Self::VerifyingPassword => write!(f, "Verifying password"),
             Self::AwaitingApproval => write!(f, "Waiting for approval"),
             Self::Connected => write!(f, "Connected"),
             Self::Error(msg) => write!(f, "Error: {msg}"),
@@ -65,6 +69,15 @@ pub struct SessionTelemetry {
     client_epoch: u64,
     decision: Option<Option<bool>>,
     changed: Arc<tokio::sync::Notify>,
+    pub session_nonce: u64,
+    redaction_counter: u64,
+    pub redaction_required: Option<(u64, u64)>,
+    redaction_acked: Option<(u64, u64)>,
+    redact_notify: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub redaction_timeout: Duration,
+    #[cfg(test)]
+    pub capturer_created: bool,
     stopped: bool,
     pub local_id: String,
     #[cfg(test)]
@@ -122,6 +135,15 @@ impl Default for SessionTelemetry {
             client_epoch: 1,
             decision: None,
             changed: Default::default(),
+            session_nonce: 0,
+            redaction_counter: 0,
+            redaction_required: None,
+            redaction_acked: None,
+            redact_notify: Default::default(),
+            #[cfg(test)]
+            redaction_timeout: Duration::from_secs(2),
+            #[cfg(test)]
+            capturer_created: false,
             stopped: false,
             local_id: String::new(),
             #[cfg(test)]
@@ -164,6 +186,8 @@ impl Default for SessionTelemetry {
 #[derive(Clone)]
 pub struct HostOptions {
     pub identity: Arc<Identity>,
+    pub access_password: Arc<AccessPasswordStore>,
+    pub require_ui_redaction: bool,
     pub clipboard: bool,
     pub relay: RelaySelection,
     pub force_synthetic: bool,
@@ -225,6 +249,7 @@ pub struct ClientOptions {
     pub clipboard: bool,
     pub mapping: Option<bool>,
     pub ticket: String,
+    pub password: Option<String>,
     pub relay: RelaySelection,
 }
 
@@ -270,6 +295,20 @@ impl SessionTelemetry {
 }
 
 impl ActiveSession {
+    pub fn ack_redaction(&self, nonce: u64, seq: u64) {
+        let mut t = self.telemetry.lock();
+        if t.session_nonce == nonce
+            && t.redaction_required == Some((nonce, seq))
+            && t.redaction_acked != Some((nonce, seq))
+        {
+            t.redaction_acked = Some((nonce, seq));
+            t.redact_notify.notify_waiters();
+        }
+    }
+    #[cfg(test)]
+    pub fn is_redaction_acked(&self, nonce: u64, seq: u64) -> bool {
+        self.telemetry.lock().redaction_acked == Some((nonce, seq))
+    }
     pub fn answer(&self, id: u64, allow: Option<bool>) {
         let mut t = self.telemetry.lock();
         if t.pending.as_ref().is_some_and(|p| p.0 == id) {
@@ -397,6 +436,7 @@ impl ActiveSession {
         t.ticket = None;
         t.relay_ready = false;
         t.changed.notify_one();
+        t.redact_notify.notify_waiters();
         drop(t);
         let _ = self.shutdown_tx.send(true);
     }
@@ -419,8 +459,15 @@ pub fn start_host_session(
     opts: HostOptions,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> ActiveSession {
+    let session_nonce = loop {
+        let n: u64 = rand::random();
+        if n != 0 {
+            break n;
+        }
+    };
     let telemetry = Arc::new(Mutex::new(SessionTelemetry {
         state: ConnectionState::Connecting,
+        session_nonce,
         relay_enabled: !matches!(opts.relay, RelaySelection::Disabled),
         relay_only: matches!(opts.relay, RelaySelection::RelayOnly(_)),
         clipboard: opts.clipboard,
@@ -562,6 +609,8 @@ pub fn start_host_session(
                     t.pending = None;
                     t.control = false;
                     t.peer_clipboard = false;
+                    t.redaction_required = None;
+                    t.redaction_acked = None;
                     t.fps = 0.0;
                     t.rtt_ms = None;
                 }
@@ -602,6 +651,36 @@ async fn await_consent(telemetry: &Mutex<SessionTelemetry>, limit: Duration) -> 
     .await
     .ok()
     .flatten()
+}
+
+/// Waits for the desktop UI to confirm that a redacted frame (hiding sensitive
+/// password fields, drafts, and ticket modals) has been presented before capture starts.
+async fn wait_for_ui_redaction(
+    telemetry: &Mutex<SessionTelemetry>,
+    nonce: u64,
+    seq: u64,
+    limit: Duration,
+) -> bool {
+    let notify = telemetry.lock().redact_notify.clone();
+    tokio::time::timeout(limit, async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let t = telemetry.lock();
+                if t.stopped {
+                    return false;
+                }
+                if t.session_nonce == nonce && t.redaction_acked == Some((nonce, seq)) {
+                    return true;
+                }
+            }
+            notified.await;
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn release_input<I: neardesk_input::InputInjector>(injector: Option<&mut SafeInputInjector<I>>) {
@@ -674,8 +753,10 @@ async fn run_host_peer_loop(
         _=shutdown_rx.changed()=>return Ok(()),
         result=tokio::time::timeout(Duration::from_secs(10), ctrl_rx.recv())=>result??,
     };
-    let ControlMessage::HandshakeReq(mut req) = first_msg else {
-        anyhow::bail!("expected HandshakeReq as first control message");
+    let (mut req, supplied_password) = match first_msg {
+        ControlMessage::HandshakeReq(req) => (req, None),
+        ControlMessage::HandshakeWithPassword { request, password } => (request, Some(password)),
+        _ => anyhow::bail!("expected handshake as first control message"),
     };
 
     #[cfg(test)]
@@ -687,33 +768,118 @@ async fn run_host_peer_loop(
         anyhow::bail!("invalid ticket or protocol version")
     }
     let conn = session.connection();
-    let changed = {
-        let mut t = telemetry.lock();
-        anyhow::ensure!(!t.stopped, "stopped");
-        t.state = ConnectionState::Connecting;
-        t.deadline = Some(Instant::now() + Duration::from_secs(30));
-        t.pending = Some((
-            rand::random(),
-            conn.remote_id().to_string().chars().take(12).collect(),
-        ));
-        t.decision = None;
-        t.changed.clone()
+    let (changed, control) = if let Some(password) = supplied_password {
+        let changed = {
+            let mut t = telemetry.lock();
+            anyhow::ensure!(!t.stopped, "stopped");
+            t.state = ConnectionState::Connecting;
+            t.deadline = None;
+            t.pending = None;
+            t.decision = None;
+            t.changed.clone()
+        };
+        let store = opts.access_password.clone();
+        let outcome = if let Some(fast) = store.precheck(&password) {
+            fast
+        } else {
+            let permit = tokio::select! {
+                _ = shutdown_rx.changed() => return Ok(()),
+                _ = conn.closed() => return Ok(()),
+                res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    store.verify_permits.clone().acquire_owned(),
+                ) => match res {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        reject_handshake(&mut ctrl_tx, "too many attempts").await;
+                        anyhow::bail!("password verification saturated");
+                    }
+                }
+            };
+            if *shutdown_rx.borrow() || conn.close_reason().is_some() {
+                drop(permit);
+                return Ok(());
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => return Ok(()),
+                _ = conn.closed() => return Ok(()),
+                result = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    store.verify(&password)
+                }) => result?,
+            }
+        };
+        match outcome {
+            VerifyOutcome::Accepted => (changed, true),
+            VerifyOutcome::Disabled => {
+                reject_handshake(&mut ctrl_tx, "password disabled").await;
+                anyhow::bail!("access password disabled");
+            }
+            VerifyOutcome::RateLimited => {
+                reject_handshake(&mut ctrl_tx, "too many attempts").await;
+                anyhow::bail!("too many password attempts");
+            }
+            VerifyOutcome::WrongPassword => {
+                reject_handshake(&mut ctrl_tx, "wrong password").await;
+                anyhow::bail!("wrong access password");
+            }
+        }
+    } else {
+        let changed = {
+            let mut t = telemetry.lock();
+            anyhow::ensure!(!t.stopped, "stopped");
+            t.state = ConnectionState::Connecting;
+            t.deadline = Some(Instant::now() + Duration::from_secs(30));
+            t.pending = Some((
+                rand::random(),
+                conn.remote_id().to_string().chars().take(12).collect(),
+            ));
+            t.decision = None;
+            t.changed.clone()
+        };
+        on_repaint();
+        let decision = tokio::select! {
+            _=shutdown_rx.changed()=>return Ok(()),
+            _=conn.closed()=>return Ok(()),
+            result=await_consent(&telemetry,Duration::from_secs(30))=>result,
+        };
+        let Some(control) = decision else {
+            reject_handshake(&mut ctrl_tx, "access denied").await;
+            anyhow::bail!("access denied or timed out")
+        };
+        (changed, control)
     };
-    on_repaint();
-    let decision = tokio::select! {
-        _=shutdown_rx.changed()=>return Ok(()),
-        _=conn.closed()=>return Ok(()),
-        result=await_consent(&telemetry,Duration::from_secs(30))=>result,
-    };
-    let Some(control) = decision else {
-        reject_handshake(&mut ctrl_tx, "access denied").await;
-        anyhow::bail!("access denied or timed out")
-    };
-    {
+    let (nonce, redact_seq, redact_timeout) = {
         let mut t = telemetry.lock();
         anyhow::ensure!(!t.stopped, "stopped");
         t.control = control;
         t.host_epoch = rand::random();
+        t.redaction_counter = t.redaction_counter.wrapping_add(1).max(1);
+        let next_seq = t.redaction_counter;
+        let nonce = t.session_nonce;
+        t.redaction_required = Some((nonce, next_seq));
+        t.redaction_acked = None;
+        #[cfg(test)]
+        let limit = t.redaction_timeout;
+        #[cfg(not(test))]
+        let limit = Duration::from_secs(2);
+        (nonce, next_seq, limit)
+    };
+    on_repaint();
+    if opts.require_ui_redaction {
+        let acked = tokio::select! {
+            _ = shutdown_rx.changed() => return Ok(()),
+            _ = conn.closed() => return Ok(()),
+            ok = wait_for_ui_redaction(&telemetry, nonce, redact_seq, redact_timeout) => ok,
+        };
+        if !acked {
+            reject_handshake(&mut ctrl_tx, "ui redaction timeout").await;
+            anyhow::bail!("ui redaction timed out before capture");
+        }
+    }
+    #[cfg(test)]
+    {
+        telemetry.lock().capturer_created = true;
     }
     let options = opts.clone();
     let peer = req.capabilities.clone();
@@ -878,6 +1044,8 @@ async fn run_host_peer_loop(
                     if let Some(inj) = injector.as_mut() {
                         let _ = inj.release_all_modifiers();
                     }
+                    #[cfg(test)]
+                    release_input(test_input.lock().as_mut());
                     let _ = portal_keys.drain_held();
                     if let Some(p) = &portal {
                         let tx = p.clone();
@@ -1396,6 +1564,15 @@ pub fn start_client_session(
 
         tel_clone.lock().state = ConnectionState::SendingRequest;
         on_repaint();
+        let password = opts.password.filter(|p| !p.is_empty());
+        if let Some(pwd) = &password
+            && !is_valid_wire_access_password(pwd)
+        {
+            tel_clone.lock().state = ConnectionState::Error("wrong password".into());
+            on_repaint();
+            endpoint.close().await;
+            return;
+        }
         // Perform handshake
         let req = HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -1403,7 +1580,14 @@ pub fn start_client_session(
             client_name: "neardesk-client".to_string(),
             capabilities: opts.quality.limit(registry.capabilities()),
         };
-        let request = ControlMessage::HandshakeReq(req.clone());
+        let used_password = password.is_some();
+        let request = match password {
+            Some(password) => ControlMessage::HandshakeWithPassword {
+                request: req.clone(),
+                password,
+            },
+            None => ControlMessage::HandshakeReq(req.clone()),
+        };
         let sent = tokio::select! {
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
             result=ctrl_send.send(&request)=>result,
@@ -1415,7 +1599,11 @@ pub fn start_client_session(
             return;
         }
 
-        tel_clone.lock().state = ConnectionState::AwaitingApproval;
+        tel_clone.lock().state = if used_password {
+            ConnectionState::VerifyingPassword
+        } else {
+            ConnectionState::AwaitingApproval
+        };
         on_repaint();
         let response = tokio::select! {
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
@@ -1445,6 +1633,9 @@ pub fn start_client_session(
                     match r.reject_reason.as_deref() {
                         Some("invalid ticket") => "expired ticket",
                         Some("access denied") => "access denied",
+                        Some("wrong password") => "wrong password",
+                        Some("password disabled") => "password disabled",
+                        Some("too many attempts") => "too many attempts",
                         _ => "handshake rejected",
                     }
                     .into(),
@@ -1457,6 +1648,8 @@ pub fn start_client_session(
                 tel_clone.lock().state =
                     ConnectionState::Error(if missing_relay && other.is_err() {
                         "missing relay".into()
+                    } else if used_password {
+                        "password unsupported".into()
                     } else {
                         "handshake failed".into()
                     });
@@ -2135,11 +2328,22 @@ mod tests {
     }
 
     fn listen_with(identity: Arc<Identity>, relay: RelaySelection) -> ActiveSession {
+        listen_with_password(identity, relay, Default::default(), false)
+    }
+
+    fn listen_with_password(
+        identity: Arc<Identity>,
+        relay: RelaySelection,
+        access_password: Arc<AccessPasswordStore>,
+        clipboard: bool,
+    ) -> ActiveSession {
         start_host_session(
             &tokio::runtime::Handle::current(),
             HostOptions {
                 identity,
-                clipboard: false,
+                access_password,
+                require_ui_redaction: false,
+                clipboard,
                 relay,
                 force_synthetic: true,
                 static_pattern: true,
@@ -2153,13 +2357,22 @@ mod tests {
     }
 
     fn dial(ticket: String) -> ActiveSession {
+        dial_with_password(ticket, None, false)
+    }
+
+    fn dial_with_password(
+        ticket: String,
+        password: Option<String>,
+        clipboard: bool,
+    ) -> ActiveSession {
         start_client_session(
             &tokio::runtime::Handle::current(),
             ClientOptions {
                 quality: Default::default(),
                 lifecycle: Default::default(),
                 ticket,
-                clipboard: false,
+                password,
+                clipboard,
                 mapping: None,
                 relay: RelaySelection::Disabled,
             },
@@ -2234,6 +2447,8 @@ mod tests {
             &rt,
             HostOptions {
                 identity: Identity::desktop()?,
+                access_password: Default::default(),
+                require_ui_redaction: false,
                 clipboard: false,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -2250,6 +2465,7 @@ mod tests {
             &rt,
             ClientOptions {
                 ticket: code(&host).await,
+                password: None,
                 clipboard: false,
                 relay: RelaySelection::Disabled,
                 mapping: None,
@@ -2506,6 +2722,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ui_redaction_gate_waits_for_ack_and_bounds_timeout() {
+        let active = ActiveSession {
+            telemetry: Arc::new(Mutex::new(SessionTelemetry {
+                session_nonce: 42,
+                redaction_required: Some((42, 1)),
+                ..Default::default()
+            })),
+            control_tx: None,
+            shutdown_tx: watch::channel(false).0,
+        };
+        // Timeout path returns false (fail-closed) when UI never confirms.
+        assert!(!wait_for_ui_redaction(&active.telemetry, 42, 1, Duration::from_millis(20)).await);
+
+        // Wrong session_nonce or seq must never satisfy the gate; exact (nonce, seq) wakes it.
+        active.telemetry.lock().redaction_required = Some((42, 2));
+        let tel = active.telemetry.clone();
+        let waiter = tokio::spawn(async move {
+            wait_for_ui_redaction(&tel, 42, 2, Duration::from_secs(2)).await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        active.ack_redaction(99, 2); // wrong nonce
+        active.ack_redaction(42, 1); // stale seq
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!waiter.is_finished());
+        active.ack_redaction(42, 2);
+        assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn require_ui_redaction_fails_closed_on_timeout_and_enforces_session_nonce()
+    -> anyhow::Result<()> {
+        let rt = tokio::runtime::Handle::current();
+        let identity = Identity::desktop()?;
+        let store = AccessPasswordStore::in_memory_with_params(10_000, Duration::from_secs(60));
+        store.set_password("GatePass!9", true)?;
+        let host = start_host_session(
+            &rt,
+            HostOptions {
+                identity,
+                access_password: store,
+                require_ui_redaction: true,
+                clipboard: false,
+                relay: RelaySelection::Disabled,
+                force_synthetic: true,
+                static_pattern: true,
+                synthetic_width: 320,
+                synthetic_height: 180,
+                target_fps: 15,
+                bitrate_kbps: Some(2000),
+            },
+            Arc::new(|| {}),
+        );
+        host.telemetry.lock().redaction_timeout = Duration::from_millis(120);
+        let ticket = code(&host).await;
+
+        // 1. No UI ack -> fail-closed: handshake rejected, capturer NEVER created!
+        let rejected = dial_with_password(ticket.clone(), Some("GatePass!9".into()), false);
+        until(|| matches!(rejected.snapshot().state, ConnectionState::Error(_))).await;
+        assert!(!host.snapshot().capturer_created);
+        drop(rejected);
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 2. Wrong session_nonce ack is ignored; matching (session_nonce, seq) lets session proceed.
+        host.telemetry.lock().redaction_timeout = Duration::from_secs(2);
+        let client = dial_with_password(ticket.clone(), Some("GatePass!9".into()), false);
+        until(|| host.snapshot().redaction_required.is_some()).await;
+        let (nonce, seq1) = host.snapshot().redaction_required.unwrap();
+        assert_eq!(nonce, host.snapshot().session_nonce);
+        assert!(seq1 >= 2); // monotonic across prior rejected handshake #1
+        host.ack_redaction(nonce ^ 1, seq1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!host.snapshot().capturer_created);
+        host.ack_redaction(nonce, seq1);
+        until(|| {
+            client.snapshot().state == ConnectionState::Connected && client.snapshot().control
+        })
+        .await;
+        assert!(host.snapshot().capturer_created);
+        client.disconnect();
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 3. Rapid reconnect on the same listener gets a strictly higher seq (never resets to 1);
+        // a delayed ack for seq1 must never satisfy handshake #3.
+        host.telemetry.lock().capturer_created = false;
+        let client2 = dial_with_password(ticket, Some("GatePass!9".into()), false);
+        until(|| host.snapshot().redaction_required.is_some()).await;
+        let (nonce2, seq2) = host.snapshot().redaction_required.unwrap();
+        assert_eq!(nonce2, nonce);
+        assert!(seq2 > seq1);
+        host.ack_redaction(nonce, seq1); // stale delayed ack from previous peer
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!host.snapshot().capturer_created);
+        host.ack_redaction(nonce, seq2);
+        until(|| {
+            client2.snapshot().state == ConnectionState::Connected && client2.snapshot().control
+        })
+        .await;
+        assert!(host.snapshot().capturer_created);
+        client2.disconnect();
+        host.disconnect();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn decisions_and_mapping_order() {
         use neardesk_protocol::PhysicalKey;
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2607,6 +2927,8 @@ mod tests {
             &rt,
             HostOptions {
                 identity: Identity::desktop()?,
+                access_password: Default::default(),
+                require_ui_redaction: false,
                 clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -2634,6 +2956,7 @@ mod tests {
                     clipboard: true,
                     mapping: None,
                     ticket,
+                    password: None,
                     relay: RelaySelection::Disabled,
                 },
                 slot.clone(),
@@ -2723,6 +3046,8 @@ mod tests {
             &rt,
             HostOptions {
                 identity: Identity::desktop()?,
+                access_password: Default::default(),
+                require_ui_redaction: false,
                 clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -2750,6 +3075,7 @@ mod tests {
                     clipboard: true,
                     mapping: None,
                     ticket,
+                    password: None,
                     relay: RelaySelection::Disabled,
                 },
                 slot.clone(),
@@ -2844,6 +3170,270 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         })
         .await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn access_password_e2e_direct_control_downgrade_release_and_clipboard()
+    -> anyhow::Result<()> {
+        use neardesk_input::{MockInjector, RecordedAction};
+        use neardesk_protocol::PhysicalKey::ControlLeft;
+
+        let rt = tokio::runtime::Handle::current();
+        let identity = Identity::desktop()?;
+        let store = AccessPasswordStore::in_memory_with_params(10_000, Duration::from_secs(60));
+        store.set_password("DeskPass!88", true)?;
+        let host = listen_with_password(
+            identity.clone(),
+            RelaySelection::Disabled,
+            store.clone(),
+            true,
+        );
+        let ticket = code(&host).await;
+
+        let slot = LatestFrameSlot::new();
+        let client = start_client_session(
+            &rt,
+            ClientOptions {
+                quality: Default::default(),
+                lifecycle: Default::default(),
+                clipboard: true,
+                mapping: None,
+                ticket: ticket.clone(),
+                password: Some("DeskPass!88".into()),
+                relay: RelaySelection::Disabled,
+            },
+            slot.clone(),
+            Arc::new(|| {}),
+        );
+
+        // Skips 30s approval completely and grants control immediately.
+        until(|| {
+            client.snapshot().state == ConnectionState::Connected && client.snapshot().control
+        })
+        .await;
+        assert!(host.snapshot().pending.is_none());
+        assert!(host.snapshot().control);
+        until(|| slot.generation() >= 1).await;
+
+        // Changing password or disabling while connected keeps the current session alive.
+        store.set_password("Rotated#99", true)?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(client.snapshot().state, ConnectionState::Connected);
+        assert!(client.snapshot().control);
+        store.set_enabled(false)?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(client.snapshot().state, ConnectionState::Connected);
+        assert!(client.snapshot().control);
+
+        // Clipboard sync obeys both toggles and view-only downgrade.
+        let left = host.snapshot().fake;
+        let right = client.snapshot().fake;
+        until(|| client.snapshot().sync_epoch().is_some()).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        *left.lock() = "pw-sync".into();
+        until(|| *right.lock() == "pw-sync").await;
+        client.set_clipboard(false);
+        until(|| host.snapshot().sync_epoch().is_none()).await;
+        *left.lock() = "blocked-clip".into();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(*right.lock(), "pw-sync");
+
+        // Downgrading to view-only blocks input and releases held modifiers.
+        let mock = host.snapshot().test_input;
+        *mock.lock() = Some(SafeInputInjector::new(
+            MockInjector::default(),
+            DisplayGeometry::new(0, 0, 320, 180),
+            false,
+        ));
+        client.send_input(InputEvent::Key {
+            code: ControlLeft,
+            pressed: true,
+        });
+        until(|| !mock.lock().as_ref().unwrap().backend().actions().is_empty()).await;
+        host.set_control(false);
+        until(|| !client.snapshot().control).await;
+        until(|| mock.lock().as_ref().unwrap().backend().actions().len() >= 2).await;
+        assert_eq!(
+            mock.lock().as_ref().unwrap().backend().actions(),
+            &[
+                RecordedAction::Key(ControlLeft, true),
+                RecordedAction::Key(ControlLeft, false),
+            ]
+        );
+        // Bypass client UI check: view-only host rejects injected input.
+        client
+            .control_tx
+            .as_ref()
+            .unwrap()
+            .send(ControlMessage::Input(
+                host.snapshot().host_epoch,
+                InputEvent::MouseMove {
+                    x: 0.5,
+                    y: 0.5,
+                    display_id: 0,
+                },
+            ))?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(mock.lock().as_ref().unwrap().backend().actions().len(), 2);
+
+        // Re-enable control, hold modifier, then disconnect and verify modifier release.
+        host.set_control(true);
+        until(|| client.snapshot().control).await;
+        client.send_input(InputEvent::Key {
+            code: ControlLeft,
+            pressed: true,
+        });
+        until(|| mock.lock().as_ref().unwrap().backend().actions().len() >= 3).await;
+        client.disconnect();
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+        assert_eq!(
+            mock.lock().as_ref().unwrap().backend().actions(),
+            &[
+                RecordedAction::Key(ControlLeft, true),
+                RecordedAction::Key(ControlLeft, false),
+                RecordedAction::Key(ControlLeft, true),
+                RecordedAction::Key(ControlLeft, false),
+            ]
+        );
+
+        // Next connection observes the disabled state and then the rotated password.
+        let disabled = dial_with_password(ticket.clone(), Some("Rotated#99".into()), false);
+        until(|| disabled.snapshot().state == ConnectionState::Error("password disabled".into()))
+            .await;
+        assert!(host.snapshot().pending.is_none());
+        drop(disabled);
+
+        store.set_enabled(true)?;
+        let stale = dial_with_password(ticket.clone(), Some("DeskPass!88".into()), false);
+        until(|| stale.snapshot().state == ConnectionState::Error("wrong password".into())).await;
+        assert!(host.snapshot().pending.is_none());
+        drop(stale);
+
+        let fresh = dial_with_password(ticket, Some("Rotated#99".into()), false);
+        until(|| fresh.snapshot().state == ConnectionState::Connected && fresh.snapshot().control)
+            .await;
+        assert!(host.snapshot().pending.is_none());
+        fresh.disconnect();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn access_password_e2e_rejection_rate_limit_revocation_and_legacy() -> anyhow::Result<()>
+    {
+        let identity = Identity::desktop()?;
+        let store = AccessPasswordStore::in_memory_with_params(10_000, Duration::from_secs(60));
+        let host = listen_with_password(
+            identity.clone(),
+            RelaySelection::Disabled,
+            store.clone(),
+            false,
+        );
+        let ticket = code(&host).await;
+
+        // 1. Disabled password rejects without popping up consent.
+        let disabled = dial_with_password(ticket.clone(), Some("AnyPass12".into()), false);
+        until(|| disabled.snapshot().state == ConnectionState::Error("password disabled".into()))
+            .await;
+        assert!(host.snapshot().pending.is_none());
+        drop(disabled);
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 2. Passwordless client still enters 30s approval path.
+        let manual = dial(ticket.clone());
+        until(|| host.snapshot().pending.is_some()).await;
+        host.answer(host.snapshot().pending.unwrap().0, None);
+        until(|| manual.snapshot().state == ConnectionState::Error("access denied".into())).await;
+        drop(manual);
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 3. 5 consecutive wrong passwords trigger lockout on the 6th (even with right password).
+        store.set_password("RightPass!7", true)?;
+        for _ in 0..5 {
+            let bad = dial_with_password(ticket.clone(), Some("WrongPass!1".into()), false);
+            until(|| bad.snapshot().state == ConnectionState::Error("wrong password".into())).await;
+            assert!(host.snapshot().pending.is_none());
+            drop(bad);
+            until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+        }
+        let locked = dial_with_password(ticket.clone(), Some("RightPass!7".into()), false);
+        until(|| locked.snapshot().state == ConnectionState::Error("too many attempts".into()))
+            .await;
+        assert!(host.snapshot().pending.is_none());
+        drop(locked);
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 4. Bounded PBKDF2 permits: disconnecting while permits are saturated does not
+        // queue or leak permits, and subsequent valid logins succeed once permits return.
+        store.set_password("RightPass!7", true)?;
+        let p1 = store.verify_permits.clone().acquire_owned().await?;
+        let p2 = store.verify_permits.clone().acquire_owned().await?;
+        assert_eq!(store.verify_permits.available_permits(), 0);
+        let dropped = dial_with_password(ticket.clone(), Some("RightPass!7".into()), false);
+        until(|| dropped.snapshot().state == ConnectionState::VerifyingPassword).await;
+        dropped.disconnect();
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+        drop((p1, p2));
+        assert_eq!(
+            store.verify_permits.available_permits(),
+            crate::access_password::MAX_CONCURRENT_PBKDF2
+        );
+        let ok_client = dial_with_password(ticket.clone(), Some("RightPass!7".into()), false);
+        until(|| {
+            ok_client.snapshot().state == ConnectionState::Connected && ok_client.snapshot().control
+        })
+        .await;
+        ok_client.disconnect();
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 5. Refresh & revoke invalidates old ticket even with valid password.
+        store.set_password("RightPass!7", true)?;
+        host.disconnect();
+        identity.refresh()?;
+        drop(tokio::time::timeout(Duration::from_millis(500), identity.listener.lock()).await?);
+        let host = listen_with_password(
+            identity.clone(),
+            RelaySelection::Disabled,
+            store.clone(),
+            false,
+        );
+        let _new_ticket = code(&host).await;
+        let revoked = dial_with_password(ticket, Some("RightPass!7".into()), false);
+        until(|| host.snapshot().rejected_token).await;
+        until(|| revoked.snapshot().state == ConnectionState::Error("expired ticket".into())).await;
+        assert!(host.snapshot().pending.is_none());
+        drop(revoked);
+        drop(host);
+
+        // 5. Legacy host that rejects unknown variant by closing control stream yields
+        // "password unsupported" on the client.
+        let legacy_key = iroh::SecretKey::generate();
+        let legacy_token: [u8; 16] = rand::random();
+        let legacy_ep = TransportEndpoint::bind_host(
+            TransportConfig {
+                relay: RelaySelection::Disabled,
+                max_inflight_video_streams: 4,
+                video_frame_timeout: Duration::from_millis(500),
+            },
+            legacy_key,
+            None,
+        )
+        .await?;
+        let legacy_ticket = legacy_ep.create_ticket(legacy_token).encode_string()?;
+        let server = tokio::spawn(async move {
+            if let Ok(mut sess) = legacy_ep.accept_session().await {
+                if let Some((_tx, mut rx)) = sess.take_control() {
+                    let _ = rx.recv().await;
+                }
+                sess.close(b"unsupported variant");
+            }
+            legacy_ep.close().await;
+        });
+        let client = dial_with_password(legacy_ticket, Some("RightPass!7".into()), false);
+        until(|| client.snapshot().state == ConnectionState::Error("password unsupported".into()))
+            .await;
+        drop(client);
+        let _ = server.await;
         Ok(())
     }
 }

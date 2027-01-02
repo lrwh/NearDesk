@@ -184,7 +184,7 @@ messages! {
     StoreFailed => "Could not save the code. It is available in memory only.", "系统保存失败，新码仅保留在内存中";
     RemoveFailed => "Entry kept. Unlock the credential store and retry deletion.", "无法删除系统凭据，已保留记录，请解锁后重试";
     Reading => "Accessing the system credential store…", "正在访问系统凭据库…";
-    HistoryHint => "Codes are saved in the system vault when available. Approval is still required.", "连接成功后自动存入系统凭据库，每次连接仍需对方确认。";
+    HistoryHint => "Codes and passwords are saved in the vault. Approval is needed without a password.", "连接码与访问密码存入系统凭据库，未提供有效密码时仍需对方 30 秒确认。";
     PrivateHistory => "New codes stay in memory unless you choose Remember.", "新设备连接码仅本次可用，点击记住可保存。";
     Empty => "No recent connections", "暂无连接记录";
     Alias => "Add a device note", "添加设备备注";
@@ -238,6 +238,46 @@ messages! {
     FfmpegFailed => "FFmpeg error/timeout", "FFmpeg 解码失败或超时";
     SoftwareFailed => "OpenH264 error", "OpenH264 解码失败";
     LoadFailed => "Cannot load identity. Close other instances and check configuration permissions.", "无法加载身份，请关闭其他实例并检查配置权限";
+    VerifyingPassword => "Verifying access password", "正在验证访问密码";
+    VerifyPasswordHint => "Connecting directly using the access password.", "正在使用访问密码免确认直连";
+    WrongPassword => "Incorrect access password. Enter it again or leave blank for 30 s approval.", "访问密码错误，请重新输入或留空走 30 秒人工确认";
+    PasswordDisabled => "Host has not enabled password access. Clear the password for 30 s approval.", "对方未开启密码免确认，请清空密码走 30 秒人工确认";
+    TooManyAttempts => "Too many failed password attempts. Please wait 60 s and retry.", "密码错误次数过多，请等待 60 秒后重试";
+    PasswordUnsupported => "Host may not support password access or connection failed. Clear password for 30 s approval.", "对方版本暂不支持密码免确认或连接失败，可清空密码走 30 秒人工确认";
+    ListeningPassword => "Password access on", "等待连接 · 密码免确认已开启";
+    AccessPassword => "Password access", "密码免确认";
+    AccessPasswordTitle => "Unattended access password", "被控端访问密码";
+    AccessPasswordOff => "Off", "未开启";
+    AccessPasswordUnset => "Not set", "未设置";
+    SetPassword => "Set password", "设置密码";
+    ManagePassword => "Manage", "管理密码";
+    PasswordPlaceholder => "Enter 6–64 visible characters", "请输入 6–64 位可见字符密码";
+    GeneratePassword => "Generate", "随机生成";
+    CopyPassword => "Copy", "复制";
+    SavePassword => "Save", "保存密码";
+    ClearPassword => "Clear", "清除密码";
+    Close => "Close", "关闭";
+    PasswordSaved => "Access password saved and enabled.", "访问密码已保存并开启";
+    PasswordCleared => "Access password cleared.", "访问密码已清除";
+    PasswordCopied => "Password copied to clipboard.", "已复制访问密码";
+    PasswordTooShort => "Password must be at least 6 characters.", "密码长度不能少于 6 位";
+    PasswordTooLong => "Password must be at most 64 characters (128 bytes).", "密码长度不能超过 64 位（128 字节）";
+    PasswordInvalidChars => "Use visible characters with no spaces or control characters.", "请使用可见字符，不要包含空格或控制字符";
+    PasswordSaveFailed => "Could not save access password. Check configuration permissions.", "无法保存访问密码，请检查配置目录权限";
+    PasswordSetFirst => "Set a password before enabling unattended access.", "请先设置访问密码后再开启";
+    PasswordHashNote => "Stored locally as a salted hash only. Changes apply to new connections.", "本地仅存加盐哈希不存明文，修改或关闭仅影响后续新连接";
+    ShowPassword => "Show password", "显示密码";
+    HidePassword => "Hide password", "隐藏密码";
+    ClientPasswordHint => "Access password (optional — blank for 30 s approval)", "访问密码（选填，留空则需对方 30 秒确认）";
+    PasswordSavedTag => "Password", "已存密码";
+    EditPasswordHint => "Change password and reconnect", "修改密码并连接";
+    PasswordPrefilled => "Ticket loaded. Enter the new password or leave blank for 30 s approval.", "已回填连接码，请输入新密码或留空走 30 秒确认";
+    PasswordLockedSharing => "End the current sharing session before changing the access password.", "请先结束当前共享后再修改访问密码";
+    PasswordAnotherInstance => "Close other NearDesk instances before managing the access password.", "请先关闭其他 NearDesk 实例后再管理访问密码";
+    PasswordStorageError => "Access password storage unavailable. Check configuration permissions.", "访问密码存储不可用，请检查配置目录权限或文件状态";
+    PasswordUnavailable => "Unavailable", "不可用";
+    StoreRolledBack => "Could not save history. Reverted the new credential store entry.", "历史保存失败，已回滚本次系统凭据写入";
+    RollbackFailed => "History save and vault rollback both failed. Unlock the vault and choose Forget.", "历史保存与凭据回滚均失败，请解锁凭据库后点击忘记重试";
 }
 impl Language {
     pub fn countdown(self, seconds: u32) -> String {
