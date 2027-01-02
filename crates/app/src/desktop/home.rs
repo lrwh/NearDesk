@@ -131,7 +131,7 @@ impl Desktop {
                 ui.ctx().request_repaint_after(Duration::from_millis(100))
             }
             mono(ui, 20., y, &mask(ticket), 19., p.text);
-            if !live {
+            if !pw_locked {
                 if tool(
                     ui,
                     rect(ui, split - 54., y - 14., 28., 28.),
@@ -183,7 +183,7 @@ impl Desktop {
                         self.ui.notify(Msg::WriteFailed)
                     }
                 }
-                if self.ui.reveal && t.pending.is_none() {
+                if self.ui.reveal {
                     Modal::new("reveal".into())
                         .frame(Frame::NONE.fill(p.bg).inner_margin(22).corner_radius(14.))
                         .show(ui.ctx(), |ui| {
@@ -203,14 +203,17 @@ impl Desktop {
                         });
                 }
             } else {
-                label(
-                    ui,
-                    20.,
-                    card_bottom - 15.,
-                    lang.text(Msg::RefreshEnds),
-                    12.,
-                    p.sub,
-                );
+                self.ui.reveal = false;
+                if live {
+                    label(
+                        ui,
+                        20.,
+                        card_bottom - 15.,
+                        lang.text(Msg::RefreshEnds),
+                        12.,
+                        p.sub,
+                    );
+                }
             }
         } else {
             label(

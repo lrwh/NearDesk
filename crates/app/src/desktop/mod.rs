@@ -65,6 +65,7 @@ pub struct State {
     password_modal: bool,
     focus_client_password: bool,
     was_password_locked: bool,
+    presented_redaction: Option<(u64, u64)>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -108,6 +109,7 @@ impl Default for State {
             password_modal: false,
             focus_client_password: false,
             was_password_locked: false,
+            presented_redaction: None,
         }
     }
 }
@@ -139,6 +141,7 @@ impl State {
         self.panel = PanelKind::Closed;
         self.password_modal = false;
         self.was_password_locked = false;
+        self.presented_redaction = None;
         self.reset_host_password_editor(ctx);
         self.show_client_password = false;
     }
@@ -371,12 +374,7 @@ impl eframe::App for Desktop {
                 self.refresh_code(ui);
             }
             self.notice(ui);
-            if password_locked
-                && t.redact_seq > 0
-                && let Some(active) = &self.session
-            {
-                active.ack_redacted(t.redact_seq);
-            }
+            self.advance_redaction_ack(ui.ctx(), &t);
         }
     }
 }
@@ -495,6 +493,7 @@ impl Desktop {
         self.ui.reveal = false;
         self.ui.password_modal = false;
         self.ui.was_password_locked = false;
+        self.ui.presented_redaction = None;
         self.ui.reset_host_password_editor(Some(ctx));
         self.clear_client_password(Some(ctx));
         if std::mem::take(&mut self.resume_host_after_client) {
@@ -515,6 +514,36 @@ impl Desktop {
         self.ui.host
             && self.session.is_some()
             && (t.pending.is_some() || !matches!(t.state, Status::Idle | Status::HostingWaiting))
+    }
+    /// Two-frame presentation handshake for the capture redaction gate:
+    /// Frame 1 paints the redacted UI, records `(nonce, seq)` and requests a repaint;
+    /// Frame 2 confirms Frame 1 has been submitted/presented and still matches the live
+    /// session before calling `ack_redaction(nonce, seq)`.
+    fn advance_redaction_ack(&mut self, ctx: &Context, t: &SessionTelemetry) {
+        let Some((nonce, seq)) = t.redaction_required else {
+            self.ui.presented_redaction = None;
+            return;
+        };
+        let ui_redacted = self.host_password_locked(t)
+            && !self.ui.reveal
+            && !self.ui.password_modal
+            && self.ui.host_password_draft.is_empty()
+            && !self.ui.show_host_password
+            && self.opts.password.is_empty()
+            && self.password_device.is_none()
+            && !self.ui.show_client_password;
+        if !ui_redacted {
+            self.ui.presented_redaction = None;
+            return;
+        }
+        if self.ui.presented_redaction == Some((nonce, seq)) {
+            if let Some(active) = &self.session {
+                active.ack_redaction(nonce, seq);
+            }
+        } else {
+            self.ui.presented_redaction = Some((nonce, seq));
+            ctx.request_repaint();
+        }
     }
     fn host_password_locked_live(&self) -> bool {
         self.ui.host
@@ -1117,6 +1146,7 @@ mod standby_tests {
                 "--height",
                 "180",
             ]),
+            false,
         )
     }
     fn snapshot(app: &Desktop) -> SessionTelemetry {
@@ -1528,8 +1558,10 @@ mod standby_tests {
         app.ui.page = Page::History;
         let device_id = app.ui.history.entries[0].device.clone().unwrap();
 
-        // Major #5: new vault Store followed by history.save() failure (path=None) rolls back.
+        // Major #5: new vault Store followed by history.save() failure (path=None) dispatches
+        // RollbackStore without prematurely reporting success or clearing `saved`.
         app.ui.history.entries[0].saved = false;
+        app.ui.message = None;
         let (tx, result) = std::sync::mpsc::channel();
         assert!(
             tx.send(Ok(Some(StoredCredential {
@@ -1544,15 +1576,15 @@ mod standby_tests {
             result,
         });
         let _ = app.frame_snapshot(&ctx);
-        assert!(!app.ui.history.entries[0].saved);
-        assert_eq!(app.ui.message.unwrap().0, Msg::StoreRolledBack);
+        assert!(app.ui.history.entries[0].saved);
+        assert!(app.ui.message.is_none());
         assert!(
             app.ui
                 .job
                 .as_ref()
                 .is_some_and(|j| j.action == Action::RollbackStore)
         );
-        // If RollbackStore itself fails, saved flag is restored so user can retry Forget.
+        // 1) When RollbackStore fails, saved stays true so user can retry Forget.
         let (rtx, rres) = std::sync::mpsc::channel();
         assert!(rtx.send(Err(())).is_ok());
         app.ui.job = Some(Job {
@@ -1563,6 +1595,18 @@ mod standby_tests {
         let _ = app.frame_snapshot(&ctx);
         assert!(app.ui.history.entries[0].saved);
         assert_eq!(app.ui.message.unwrap().0, Msg::RollbackFailed);
+
+        // 2) When RollbackStore succeeds, saved flips to false and StoreRolledBack is shown.
+        let (rtx, rres) = std::sync::mpsc::channel();
+        assert!(rtx.send(Ok(None)).is_ok());
+        app.ui.job = Some(Job {
+            id: device_id.clone(),
+            action: Action::RollbackStore,
+            result: rres,
+        });
+        let _ = app.frame_snapshot(&ctx);
+        assert!(!app.ui.history.entries[0].saved);
+        assert_eq!(app.ui.message.unwrap().0, Msg::StoreRolledBack);
 
         // Major #4: restarted entry refreshing with a new ticket queries vault and preserves
         // saved password even when history.json had a stale has_password=false flag.
@@ -1690,7 +1734,7 @@ mod standby_tests {
         t.state = Status::Connecting;
         assert!(host.host_password_locked(&t));
 
-        // Simulate the exact redaction pass from eframe::App::ui.
+        // Simulate the exact redaction pass from eframe::App::ui and verify two-frame ack.
         host.ui.reveal = false;
         host.ui.password_modal = false;
         host.ui.reset_host_password_editor(Some(&ctx));
@@ -1700,6 +1744,22 @@ mod standby_tests {
         assert!(host.ui.host_password_draft.is_empty());
         assert!(!host.ui.show_host_password);
         assert!(!host.ui.reveal && !host.ui.password_modal);
+
+        // Two-frame presentation handshake: frame 1 records without acking, frame 2 acks.
+        let nonce = host.session.as_ref().unwrap().snapshot().session_nonce;
+        host.session
+            .as_ref()
+            .unwrap()
+            .telemetry
+            .lock()
+            .redaction_required = Some((nonce, 1));
+        t.redaction_required = Some((nonce, 1));
+        host.advance_redaction_ack(&ctx, &t);
+        assert_eq!(host.ui.presented_redaction, Some((nonce, 1)));
+        assert!(!host.session.as_ref().unwrap().is_redaction_acked(nonce, 1));
+        // Frame 2 acks matching (nonce, 1) after Frame 1 has been submitted/presented.
+        host.advance_redaction_ack(&ctx, &t);
+        assert!(host.session.as_ref().unwrap().is_redaction_acked(nonce, 1));
         host.stop(&ctx);
     }
 

@@ -340,18 +340,25 @@ impl Desktop {
             Ok(value) => value,
         };
         if job.action == Action::RollbackStore {
-            if result.is_err() {
-                if let Some(e) = self
-                    .ui
-                    .history
-                    .entries
-                    .iter_mut()
-                    .find(|e| e.device.as_ref() == Some(&job.id))
-                {
+            if let Some(e) = self
+                .ui
+                .history
+                .entries
+                .iter_mut()
+                .find(|e| e.device.as_ref() == Some(&job.id))
+            {
+                if result.is_ok() {
+                    e.saved = false;
+                    e.has_password = e.password.is_some();
+                } else {
                     e.saved = true;
                 }
-                self.ui.notify(Msg::RollbackFailed);
             }
+            self.ui.notify(if result.is_ok() {
+                Msg::StoreRolledBack
+            } else {
+                Msg::RollbackFailed
+            });
             return;
         }
         let Some(i) = self
@@ -383,18 +390,15 @@ impl Desktop {
             (Action::Connect | Action::LoadForPassword | Action::RefreshWithTicket, Ok(_)) => (),
             (Action::Store, Ok(stored)) => {
                 let prev_saved = self.ui.history.entries[i].saved;
-                let prev_has_password = self.ui.history.entries[i].has_password;
                 self.ui.history.entries[i].saved = true;
                 if let Some(cred) = stored {
                     self.ui.history.entries[i].has_password = cred.password.is_some();
                 }
                 if self.ui.history.save().is_err() {
                     if !prev_saved {
-                        self.ui.history.entries[i].saved = false;
-                        self.ui.history.entries[i].has_password = prev_has_password;
+                        // Keep saved=true until async RollbackStore actually confirms deletion.
                         self.ui.job = Some(Job::start(job.id, Action::RollbackStore, None));
                         ctx.request_repaint();
-                        self.ui.notify(Msg::StoreRolledBack);
                     } else {
                         self.ui.notify(Msg::Partial);
                     }

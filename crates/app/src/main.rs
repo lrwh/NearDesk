@@ -176,7 +176,7 @@ fn main() -> anyhow::Result<()> {
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::Theme::Light);
-            let mut app = Desktop::new(handle, opts);
+            let mut app = Desktop::new(handle, opts, true);
             if let Some(mode) = app.opts.mode
                 && (mode == Mode::Host || !app.opts.ticket.is_empty())
             {
@@ -192,6 +192,7 @@ struct Desktop {
     permissions: Option<permissions::Permissions>,
     identity: Option<Arc<identity::Identity>>,
     password_device: Option<String>,
+    require_ui_redaction: bool,
     refreshing: bool,
     resume_host_after_client: bool,
     ui: desktop::State,
@@ -225,12 +226,13 @@ impl RenderStats {
 }
 
 impl Desktop {
-    fn new(handle: tokio::runtime::Handle, opts: Options) -> Self {
+    fn new(handle: tokio::runtime::Handle, opts: Options, require_ui_redaction: bool) -> Self {
         Self {
             permissions: permissions::Permissions::detect(),
             resume_host_after_client: false,
             identity: identity::Identity::desktop().ok(),
             password_device: None,
+            require_ui_redaction,
             refreshing: false,
             ui: Default::default(),
             handle,
@@ -349,6 +351,7 @@ impl Desktop {
                     HostOptions {
                         identity,
                         access_password,
+                        require_ui_redaction: self.require_ui_redaction,
                         clipboard: self.ui.clipboard,
                         relay,
                         force_synthetic: o.synthetic,

@@ -69,9 +69,14 @@ pub struct SessionTelemetry {
     client_epoch: u64,
     decision: Option<Option<bool>>,
     changed: Arc<tokio::sync::Notify>,
-    pub redact_seq: u64,
-    redact_acked: u64,
+    pub session_nonce: u64,
+    pub redaction_required: Option<(u64, u64)>,
+    redaction_acked: Option<(u64, u64)>,
     redact_notify: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub redaction_timeout: Duration,
+    #[cfg(test)]
+    pub capturer_created: bool,
     stopped: bool,
     pub local_id: String,
     #[cfg(test)]
@@ -129,9 +134,14 @@ impl Default for SessionTelemetry {
             client_epoch: 1,
             decision: None,
             changed: Default::default(),
-            redact_seq: 0,
-            redact_acked: 0,
+            session_nonce: 0,
+            redaction_required: None,
+            redaction_acked: None,
             redact_notify: Default::default(),
+            #[cfg(test)]
+            redaction_timeout: Duration::from_secs(2),
+            #[cfg(test)]
+            capturer_created: false,
             stopped: false,
             local_id: String::new(),
             #[cfg(test)]
@@ -175,6 +185,7 @@ impl Default for SessionTelemetry {
 pub struct HostOptions {
     pub identity: Arc<Identity>,
     pub access_password: Arc<AccessPasswordStore>,
+    pub require_ui_redaction: bool,
     pub clipboard: bool,
     pub relay: RelaySelection,
     pub force_synthetic: bool,
@@ -282,12 +293,19 @@ impl SessionTelemetry {
 }
 
 impl ActiveSession {
-    pub fn ack_redacted(&self, seq: u64) {
+    pub fn ack_redaction(&self, nonce: u64, seq: u64) {
         let mut t = self.telemetry.lock();
-        if seq > t.redact_acked {
-            t.redact_acked = seq;
+        if t.session_nonce == nonce
+            && t.redaction_required == Some((nonce, seq))
+            && t.redaction_acked != Some((nonce, seq))
+        {
+            t.redaction_acked = Some((nonce, seq));
             t.redact_notify.notify_waiters();
         }
+    }
+    #[cfg(test)]
+    pub fn is_redaction_acked(&self, nonce: u64, seq: u64) -> bool {
+        self.telemetry.lock().redaction_acked == Some((nonce, seq))
     }
     pub fn answer(&self, id: u64, allow: Option<bool>) {
         let mut t = self.telemetry.lock();
@@ -439,8 +457,15 @@ pub fn start_host_session(
     opts: HostOptions,
     on_repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> ActiveSession {
+    let session_nonce = loop {
+        let n: u64 = rand::random();
+        if n != 0 {
+            break n;
+        }
+    };
     let telemetry = Arc::new(Mutex::new(SessionTelemetry {
         state: ConnectionState::Connecting,
+        session_nonce,
         relay_enabled: !matches!(opts.relay, RelaySelection::Disabled),
         relay_only: matches!(opts.relay, RelaySelection::RelayOnly(_)),
         clipboard: opts.clipboard,
@@ -582,6 +607,8 @@ pub fn start_host_session(
                     t.pending = None;
                     t.control = false;
                     t.peer_clipboard = false;
+                    t.redaction_required = None;
+                    t.redaction_acked = None;
                     t.fps = 0.0;
                     t.rtt_ms = None;
                 }
@@ -624,10 +651,11 @@ async fn await_consent(telemetry: &Mutex<SessionTelemetry>, limit: Duration) -> 
     .flatten()
 }
 
-/// Waits briefly for the desktop UI to paint one redacted frame (hiding any
-/// sensitive password fields/modals) before real screen capture begins.
+/// Waits for the desktop UI to confirm that a redacted frame (hiding sensitive
+/// password fields, drafts, and ticket modals) has been presented before capture starts.
 async fn wait_for_ui_redaction(
     telemetry: &Mutex<SessionTelemetry>,
+    nonce: u64,
     seq: u64,
     limit: Duration,
 ) -> bool {
@@ -639,8 +667,11 @@ async fn wait_for_ui_redaction(
             notified.as_mut().enable();
             {
                 let t = telemetry.lock();
-                if t.stopped || t.redact_acked >= seq {
-                    return t.redact_acked >= seq;
+                if t.stopped {
+                    return false;
+                }
+                if t.session_nonce == nonce && t.redaction_acked == Some((nonce, seq)) {
+                    return true;
                 }
             }
             notified.await;
@@ -816,21 +847,38 @@ async fn run_host_peer_loop(
         };
         (changed, control)
     };
-    let redact_seq = {
+    let (nonce, redact_seq, redact_timeout) = {
         let mut t = telemetry.lock();
         anyhow::ensure!(!t.stopped, "stopped");
         t.control = control;
         t.host_epoch = rand::random();
-        t.redact_seq = t.redact_seq.wrapping_add(1).max(1);
-        t.redact_seq
+        let next_seq = t
+            .redaction_required
+            .map_or(1, |(_, s)| s.wrapping_add(1).max(1));
+        let nonce = t.session_nonce;
+        t.redaction_required = Some((nonce, next_seq));
+        t.redaction_acked = None;
+        #[cfg(test)]
+        let limit = t.redaction_timeout;
+        #[cfg(not(test))]
+        let limit = Duration::from_secs(2);
+        (nonce, next_seq, limit)
     };
     on_repaint();
-    if !opts.force_synthetic {
-        tokio::select! {
+    if opts.require_ui_redaction {
+        let acked = tokio::select! {
             _ = shutdown_rx.changed() => return Ok(()),
             _ = conn.closed() => return Ok(()),
-            _ = wait_for_ui_redaction(&telemetry, redact_seq, Duration::from_millis(150)) => {}
+            ok = wait_for_ui_redaction(&telemetry, nonce, redact_seq, redact_timeout) => ok,
+        };
+        if !acked {
+            reject_handshake(&mut ctrl_tx, "ui redaction timeout").await;
+            anyhow::bail!("ui redaction timed out before capture");
         }
+    }
+    #[cfg(test)]
+    {
+        telemetry.lock().capturer_created = true;
     }
     let options = opts.clone();
     let peer = req.capabilities.clone();
@@ -2293,6 +2341,7 @@ mod tests {
             HostOptions {
                 identity,
                 access_password,
+                require_ui_redaction: false,
                 clipboard,
                 relay,
                 force_synthetic: true,
@@ -2398,6 +2447,7 @@ mod tests {
             HostOptions {
                 identity: Identity::desktop()?,
                 access_password: Default::default(),
+                require_ui_redaction: false,
                 clipboard: false,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -2673,25 +2723,84 @@ mod tests {
     #[tokio::test]
     async fn ui_redaction_gate_waits_for_ack_and_bounds_timeout() {
         let active = ActiveSession {
-            telemetry: Default::default(),
+            telemetry: Arc::new(Mutex::new(SessionTelemetry {
+                session_nonce: 42,
+                redaction_required: Some((42, 1)),
+                ..Default::default()
+            })),
             control_tx: None,
             shutdown_tx: watch::channel(false).0,
         };
-        // Timeout path returns false without hanging when UI never paints.
-        assert!(!wait_for_ui_redaction(&active.telemetry, 1, Duration::from_millis(20)).await);
+        // Timeout path returns false (fail-closed) when UI never confirms.
+        assert!(!wait_for_ui_redaction(&active.telemetry, 42, 1, Duration::from_millis(20)).await);
 
-        // Ack path wakes immediately once UI confirms redaction frame painted.
+        // Wrong session_nonce or seq must never satisfy the gate; exact (nonce, seq) wakes it.
+        active.telemetry.lock().redaction_required = Some((42, 2));
         let tel = active.telemetry.clone();
-        let waiter =
-            tokio::spawn(
-                async move { wait_for_ui_redaction(&tel, 2, Duration::from_secs(2)).await },
-            );
+        let waiter = tokio::spawn(async move {
+            wait_for_ui_redaction(&tel, 42, 2, Duration::from_secs(2)).await
+        });
         tokio::time::sleep(Duration::from_millis(15)).await;
-        active.ack_redacted(1); // older seq does not satisfy seq=2
+        active.ack_redaction(99, 2); // wrong nonce
+        active.ack_redaction(42, 1); // stale seq
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(!waiter.is_finished());
-        active.ack_redacted(2);
+        active.ack_redaction(42, 2);
         assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn require_ui_redaction_fails_closed_on_timeout_and_enforces_session_nonce()
+    -> anyhow::Result<()> {
+        let rt = tokio::runtime::Handle::current();
+        let identity = Identity::desktop()?;
+        let store = AccessPasswordStore::in_memory_with_params(10_000, Duration::from_secs(60));
+        store.set_password("GatePass!9", true)?;
+        let host = start_host_session(
+            &rt,
+            HostOptions {
+                identity,
+                access_password: store,
+                require_ui_redaction: true,
+                clipboard: false,
+                relay: RelaySelection::Disabled,
+                force_synthetic: true,
+                static_pattern: true,
+                synthetic_width: 320,
+                synthetic_height: 180,
+                target_fps: 15,
+                bitrate_kbps: Some(2000),
+            },
+            Arc::new(|| {}),
+        );
+        host.telemetry.lock().redaction_timeout = Duration::from_millis(120);
+        let ticket = code(&host).await;
+
+        // 1. No UI ack -> fail-closed: handshake rejected, capturer NEVER created!
+        let rejected = dial_with_password(ticket.clone(), Some("GatePass!9".into()), false);
+        until(|| matches!(rejected.snapshot().state, ConnectionState::Error(_))).await;
+        assert!(!host.snapshot().capturer_created);
+        drop(rejected);
+        until(|| host.snapshot().state == ConnectionState::HostingWaiting).await;
+
+        // 2. Wrong session_nonce ack is ignored; matching (session_nonce, seq) lets session proceed.
+        host.telemetry.lock().redaction_timeout = Duration::from_secs(2);
+        let client = dial_with_password(ticket, Some("GatePass!9".into()), false);
+        until(|| host.snapshot().redaction_required.is_some()).await;
+        let (nonce, seq) = host.snapshot().redaction_required.unwrap();
+        assert_eq!(nonce, host.snapshot().session_nonce);
+        host.ack_redaction(nonce ^ 1, seq);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!host.snapshot().capturer_created);
+        host.ack_redaction(nonce, seq);
+        until(|| {
+            client.snapshot().state == ConnectionState::Connected && client.snapshot().control
+        })
+        .await;
+        assert!(host.snapshot().capturer_created);
+        client.disconnect();
+        host.disconnect();
+        Ok(())
     }
 
     #[tokio::test]
@@ -2797,6 +2906,7 @@ mod tests {
             HostOptions {
                 identity: Identity::desktop()?,
                 access_password: Default::default(),
+                require_ui_redaction: false,
                 clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -2915,6 +3025,7 @@ mod tests {
             HostOptions {
                 identity: Identity::desktop()?,
                 access_password: Default::default(),
+                require_ui_redaction: false,
                 clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
